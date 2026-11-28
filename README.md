@@ -10,6 +10,14 @@
   Local only. No accounts, no cloud, no telemetry.
 </p>
 
+<p align="center">
+  <a href="https://github.com/chriscasella/radlock/releases/latest"><img src="https://img.shields.io/github/v/release/chriscasella/radlock?label=release&color=8b5cf6" alt="Latest release"></a>
+  <a href="https://github.com/chriscasella/radlock/actions/workflows/ci.yml"><img src="https://github.com/chriscasella/radlock/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22d3ee" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white" alt="Platform: Windows 10 and 11">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust" alt="Rust 1.85 or newer"></a>
+</p>
+
 ---
 
 Radlock turns any file or folder into a single encrypted `.radlock` file that can only
