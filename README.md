@@ -133,16 +133,9 @@ the password, and click **Decrypt**. The original file or folder reappears next 
 
 When you decrypt a **folder**, the window stays open and the folder opens in Explorer:
 
-<pre>
-┌─ Radlock ──────────────────────────────────────────┐
-│ Folder unlocked: Photos                            │
-│                                                    │
-│ Work with your files, then click Close and         │
-│ Encrypt. Changes are saved back to Photos.radlock  │
-│                                                    │
-│ [ Close and Encrypt ]  [ Open folder ]             │
-└────────────────────────────────────────────────────┘
-</pre>
+<p align="center">
+  <img src="assets/screenshot-decrypted-folder.png" width="482" alt="The Radlock window for an unlocked folder, with Close and Encrypt and Open folder buttons">
+</p>
 
 Edit, add, or delete files as you like. When you're done, click **Close and Encrypt**:
 
