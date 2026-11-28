@@ -25,6 +25,20 @@ be opened with your password. Right-click to encrypt, double-click to decrypt. I
 written in Rust and uses modern, well-reviewed cryptography (XChaCha20-Poly1305 and
 Argon2id).
 
+> **Why "Radlock"?** The name is **R**ust + p**adlock**. Rust isn't just an
+> implementation detail here. It's a big part of why Radlock can be trusted with your
+> files:
+>
+> - **Memory safety.** Rust prevents whole classes of bugs, like buffer overflows and
+>   use-after-free, that have caused serious vulnerabilities in security tools written
+>   in C and C++.
+> - **Proven cryptography.** Encryption and key derivation come from the
+>   [RustCrypto](https://github.com/RustCrypto) libraries, not home-grown code.
+> - **Secrets don't linger.** Your password and the encryption key are wiped from memory
+>   as soon as they're no longer needed ([`zeroize`](https://crates.io/crates/zeroize)).
+> - **One small, fast program.** No runtime or garbage collector to install, so it
+>   streams huge files with low, constant memory use.
+
 <p align="center">
   <img src="assets/radlock-file-128.png" width="64" alt=".radlock file icon"><br>
   <sub>What your encrypted files look like in Explorer</sub>
