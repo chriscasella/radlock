@@ -191,6 +191,8 @@ save your work before clicking.
 12. [x] Optional delete-original after encrypting
 13. [x] Double-click .radlock opens the decrypt window
 14. [x] Custom icons: .radlock files, program, window
+15. [x] Renamed to Radlock (`.radlock`, magic `RDLK`)
+16. [x] Setup window (double-click radlock-gui.exe) + GitHub Actions release workflow
 
 ---
 

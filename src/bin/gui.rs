@@ -478,31 +478,39 @@ impl eframe::App for App {
     }
 }
 
-fn parse_args() -> Result<(Action, PathBuf), String> {
+enum Launch {
+    Run(Action, PathBuf),
+    /// Started with no arguments (e.g. double-clicked after download).
+    Setup,
+    Usage(String),
+}
+
+fn parse_args() -> Launch {
     const USAGE: &str = "Usage: radlock-gui [encrypt|decrypt] <path>\n\nThis program is normally started from Explorer: double-click a .radlock file, or right-click a file or folder.";
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        [verb, path] if verb == "encrypt" => Ok((Action::Encrypt, PathBuf::from(path))),
-        [verb, path] if verb == "decrypt" => Ok((Action::Decrypt, PathBuf::from(path))),
+        [] if cfg!(windows) => Launch::Setup,
+        [verb, path] if verb == "encrypt" => Launch::Run(Action::Encrypt, PathBuf::from(path)),
+        [verb, path] if verb == "decrypt" => Launch::Run(Action::Decrypt, PathBuf::from(path)),
         // Bare path ("Open with", drag onto the exe): decide by extension.
         [path] => {
             let path = PathBuf::from(path);
             let is_enc = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("radlock"));
-            Ok((if is_enc { Action::Decrypt } else { Action::Encrypt }, path))
+            Launch::Run(if is_enc { Action::Decrypt } else { Action::Encrypt }, path)
         }
-        _ => Err(USAGE.into()),
+        _ => Launch::Usage(USAGE.into()),
     }
 }
 
 fn main() -> eframe::Result {
-    let (app, height) = match parse_args() {
-        Ok((action, path)) => {
-            let h = if action == Action::Encrypt { 305.0 } else { 225.0 };
-            (Ok(App::new(action, path)), h)
-        }
-        Err(msg) => (Err(msg), 140.0),
+    let launch = parse_args();
+    let height = match &launch {
+        Launch::Run(Action::Encrypt, _) => 305.0,
+        Launch::Run(Action::Decrypt, _) => 225.0,
+        Launch::Setup => 235.0,
+        Launch::Usage(_) => 140.0,
     };
 
     let options = eframe::NativeOptions {
@@ -522,9 +530,17 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Radlock",
         options,
-        Box::new(move |_cc| match app {
-            Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
-            Err(msg) => Ok(Box::new(Message(msg))),
+        Box::new(move |_cc| {
+            Ok(match launch {
+                Launch::Run(action, path) => {
+                    Box::new(App::new(action, path)) as Box<dyn eframe::App>
+                }
+                #[cfg(windows)]
+                Launch::Setup => Box::new(Setup::new()),
+                #[cfg(not(windows))]
+                Launch::Setup => Box::new(Message(String::new())),
+                Launch::Usage(msg) => Box::new(Message(msg)),
+            })
         }),
     )
 }
@@ -540,5 +556,135 @@ impl eframe::App for Message {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
+    }
+}
+
+/// Install / uninstall screen, shown when the exe is double-clicked directly.
+#[cfg(windows)]
+struct Setup {
+    installed: bool,
+    /// (success, message) from the last action.
+    status: Option<(bool, String)>,
+}
+
+#[cfg(windows)]
+impl Setup {
+    fn new() -> Self {
+        Self {
+            installed: radlock::shell::is_installed(),
+            status: None,
+        }
+    }
+
+    fn install(&mut self) {
+        self.status = Some(match radlock::shell::install() {
+            Ok(dir) => {
+                self.installed = true;
+                (
+                    true,
+                    format!(
+                        "Installed to {}.\nYou can delete the downloaded files now.",
+                        dir.display()
+                    ),
+                )
+            }
+            Err(e) => (false, format!("Install failed: {e}")),
+        });
+    }
+
+    fn uninstall(&mut self) {
+        self.status = Some(match radlock::shell::uninstall() {
+            Ok(left) if left.is_empty() => {
+                self.installed = false;
+                (
+                    true,
+                    "Radlock was removed. Your .radlock files were not touched.".into(),
+                )
+            }
+            Ok(left) => {
+                self.installed = false;
+                let dir = left[0]
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default();
+                (
+                    true,
+                    format!(
+                        "Radlock was removed from Explorer.\nTo finish, close this window and delete:\n{dir}"
+                    ),
+                )
+            }
+            Err(e) => (false, format!("Uninstall failed: {e}")),
+        });
+    }
+}
+
+#[cfg(windows)]
+impl eframe::App for Setup {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Radlock Setup");
+            ui.label(egui::RichText::new("A padlock for your files.").weak());
+            ui.add_space(10.0);
+
+            if self.installed {
+                ui.label("Radlock is installed for your account.");
+                ui.add_space(4.0);
+                ui.label("\u{2022} Right-click a file or folder, then Encrypt with Radlock");
+                ui.label(
+                    egui::RichText::new("   On Windows 11: Show more options, or Shift+right-click")
+                        .small()
+                        .weak(),
+                );
+                ui.label("\u{2022} Double-click a .radlock file to decrypt it");
+            } else {
+                ui.label(
+                    "Adds Radlock to the Explorer right-click menu, and lets you \
+                     double-click .radlock files to open them.",
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Installs for your account only. No administrator rights needed.",
+                    )
+                    .weak(),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if self.installed {
+                    if ui.button("Reinstall / Update").clicked() {
+                        self.install();
+                    }
+                    if ui.button("Uninstall").clicked() {
+                        self.uninstall();
+                    }
+                } else {
+                    let install = egui::Button::new(egui::RichText::new("Install").strong())
+                        .min_size(egui::vec2(110.0, 28.0));
+                    if ui.add(install).clicked() {
+                        self.install();
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+
+            if let Some((ok, msg)) = &self.status {
+                ui.add_space(8.0);
+                let color = if *ok {
+                    ui.visuals().text_color()
+                } else {
+                    ui.visuals().error_fg_color
+                };
+                ui.colored_label(color, msg);
+            }
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
