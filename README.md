@@ -116,18 +116,33 @@ You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next t
 > ⚠️ **There is no password recovery.** If you forget the password, the data cannot
 > be recovered by anyone, including you. Use a password manager.
 
-![Encryption window screenshot](./assets/image-1.png)
+<p align="center">
+  <img src="assets/screenshot-encrypt.png" width="442" alt="The Radlock Encrypt window">
+</p>
 
 ### Decrypt
 
 Double-click the `.radlock` file (or right-click → **Decrypt with Radlock**), enter
 the password, and click **Decrypt**. The original file or folder reappears next to it.
 
+<p align="center">
+  <img src="assets/screenshot-decrypt.png" width="442" alt="The Radlock Decrypt window">
+</p>
+
 ### Unlocked folder sessions
 
 When you decrypt a **folder**, the window stays open and the folder opens in Explorer:
 
-![Decryption window screenshot](./assets/image-1.png)
+<pre>
+┌─ Radlock ──────────────────────────────────────────┐
+│ Folder unlocked: Photos                            │
+│                                                    │
+│ Work with your files, then click Close and         │
+│ Encrypt. Changes are saved back to Photos.radlock  │
+│                                                    │
+│ [ Close and Encrypt ]  [ Open folder ]             │
+└────────────────────────────────────────────────────┘
+</pre>
 
 Edit, add, or delete files as you like. When you're done, click **Close and Encrypt**:
 
