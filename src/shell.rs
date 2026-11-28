@@ -65,8 +65,15 @@ fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies the executables next to the running one into the install dir and adds
-/// the menu entries. Returns the install dir.
+/// True if the Explorer menu entries are registered for this user.
+pub fn is_installed() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(ENTRIES[0].key)
+        .is_ok()
+}
+
+/// Copies the executables found next to the running one (CLI or GUI) into the
+/// install dir and adds the menu entries. Returns the install dir.
 pub fn install() -> Result<PathBuf> {
     let here = std::env::current_exe()?;
     let src_dir = here.parent().expect("exe has a parent dir");
@@ -82,7 +89,11 @@ pub fn install() -> Result<PathBuf> {
     let dir = install_dir()?;
     fs::create_dir_all(&dir)?;
     copy_if_different(&gui_src, &dir.join(GUI_EXE))?;
-    copy_if_different(&here, &dir.join(CLI_EXE))?;
+    // The command-line tool is optional for Explorer use; install it when present.
+    let cli_src = src_dir.join(CLI_EXE);
+    if cli_src.exists() {
+        copy_if_different(&cli_src, &dir.join(CLI_EXE))?;
+    }
 
     let icon = dir.join(FILE_ICON);
     fs::write(&icon, FILE_ICON_BYTES)?;

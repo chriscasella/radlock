@@ -7,7 +7,6 @@ rust-version = "1.85"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/chriscasella/radlock"
-homepage = "https://github.com/chriscasella/radlock"
 keywords = ["encryption", "password", "argon2", "xchacha20", "windows"]
 categories = ["cryptography", "command-line-utilities", "filesystem"]
 # Only what's needed to build; README images are served from the repository.
