@@ -1,0 +1,333 @@
+<p align="center">
+  <img src="assets/icon.png" width="96" alt="Radlock icon">
+</p>
+
+<h1 align="center">Radlock</h1>
+
+<p align="center">
+  <b>A padlock for your files.</b><br>
+  Password-protect your files and folders on Windows, right from Explorer.<br>
+  Local only. No accounts, no cloud, no telemetry.
+</p>
+
+---
+
+Radlock turns any file or folder into a single encrypted `.radlock` file that can only
+be opened with your password. Right-click to encrypt, double-click to decrypt. It's
+written in Rust and uses modern, well-reviewed cryptography (XChaCha20-Poly1305 and
+Argon2id).
+
+<p align="center">
+  <img src="assets/radlock-file-128.png" width="64" alt=".radlock file icon"><br>
+  <sub>What your encrypted files look like in Explorer</sub>
+</p>
+
+## Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Using Radlock in Explorer](#using-radlock-in-explorer)
+- [Using the command line](#using-the-command-line)
+- [Security](#security)
+- [Troubleshooting & FAQ](#troubleshooting--faq)
+- [Uninstalling](#uninstalling)
+- [For developers](#for-developers)
+- [License](#license)
+
+## Features
+
+- **Encrypt files and whole folders.** A folder becomes one `.radlock` file, which hides
+  the file names, sizes, and folder structure, not just the contents.
+- **Explorer integration.** Right-click → *Encrypt with Radlock*. Double-click a
+  `.radlock` file to decrypt it.
+- **Unlocked folder sessions.** Decrypt a folder, work on your files, then click
+  **Close and Encrypt** to lock it back up with the same password. Radlock warns
+  you if any files are still open in another program first.
+- **Optional "delete original".** The original is removed only after the encrypted
+  copy has been written *and* verified to decrypt correctly.
+- **Tamper detection.** If an encrypted file is modified, truncated, or corrupted in any
+  way, decryption fails instead of handing you damaged data.
+- **Never leaves half-finished files.** Output is written to a temporary file and only
+  put in place once everything succeeds.
+- **Fast and memory-friendly.** Files are streamed in chunks, so a 50 GB file uses
+  the same small amount of memory as a 5 KB one.
+- **Command-line tool included** for scripting and power users.
+
+## Installation
+
+There are no prebuilt downloads yet. You build it from source, which takes a few
+minutes.
+
+### 1. Install Rust
+
+Download and run **rustup** from <https://rustup.rs>. On Windows it will offer to install
+the Visual Studio C++ Build Tools if you don't have them. Accept that, as Rust needs
+them. Rust **1.85 or newer** is required. If you already have Rust, run `rustup update`.
+
+### 2. Build Radlock
+
+Download or clone this repository, open a terminal in its folder, and run:
+
+```powershell
+cargo build --release
+```
+
+This creates two programs in `target\release\`:
+
+| Program | What it is |
+|---------|------------|
+| `radlock.exe` | Command-line tool |
+| `radlock-gui.exe` | The password window used by Explorer |
+
+### 3. Add it to Explorer (Windows)
+
+```powershell
+.\target\release\radlock.exe install-menu
+```
+
+This:
+
+- copies both programs to `%LOCALAPPDATA%\Programs\Radlock`
+- adds **Encrypt with Radlock** to the right-click menu for files and folders
+- adds **Decrypt with Radlock** for `.radlock` files and makes double-click open them
+- gives `.radlock` files their own icon
+
+It only touches your own user account. **No administrator rights are needed**, and it
+can be fully undone with [`uninstall-menu`](#uninstalling).
+
+> **Updating:** after pulling new changes, run `cargo build --release` and then
+> `install-menu` again to copy the new version into place.
+
+## Using Radlock in Explorer
+
+> **Windows 11:** Radlock's entries appear in the classic menu. Right-click and
+> choose **Show more options**, or hold **Shift** while right-clicking.
+
+### Encrypt a file or folder
+
+1. Right-click the file or folder → **Encrypt with Radlock**.
+2. Enter a password twice. Tick **Show password** if you want to see what you're typing.
+3. Optionally tick **Delete original after encrypting**.
+4. Click **Encrypt**.
+
+You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next to the
+`Photos` folder.
+
+> ⚠️ **There is no password recovery.** If you forget the password, the data cannot
+> be recovered by anyone, including you. Use a password manager.
+
+![Encryption window screenshot](./assets/image-1.png)
+
+### Decrypt
+
+Double-click the `.radlock` file (or right-click → **Decrypt with Radlock**), enter
+the password, and click **Decrypt**. The original file or folder reappears next to it.
+
+### Unlocked folder sessions
+
+When you decrypt a **folder**, the window stays open and the folder opens in Explorer:
+
+![Decryption window screenshot](./assets/image-1.png)
+
+Edit, add, or delete files as you like. When you're done, click **Close and Encrypt**:
+
+- If any file is still open in another program (say, a document in Word), the window
+  flashes an error listing those files. Close them and click again.
+- Otherwise your changes are encrypted back into `Photos.radlock` with the same password,
+  the new file is verified, and the decrypted folder is deleted.
+
+If you close the window while the folder is unlocked, Radlock asks whether to
+**Close and Encrypt**, **Leave decrypted**, or go **Back**. It won't silently leave your
+files exposed.
+
+> **Save your work first.** Some editors (Notepad, VS Code, most text editors) don't
+> keep files open, so Radlock can't tell if you have unsaved changes in them.
+> Only what's saved to disk gets encrypted.
+
+### Window options
+
+| Option | What it does |
+|--------|--------------|
+| Show password | Reveals what you've typed |
+| Overwrite output if it exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
+| Delete original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
+
+Keyboard: **Enter** moves to the next field or submits; **Esc** cancels.
+
+## Using the command line
+
+The command-line tool works the same way and always asks for the password at a hidden
+prompt (it never accepts the password as an argument, which would leak it into your
+shell history).
+
+```text
+radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original]
+radlock decrypt <file.radlock>       [-o <output>] [--force]
+radlock install-menu             # Windows: add Explorer integration
+radlock uninstall-menu           # Windows: remove it
+```
+
+Examples:
+
+```powershell
+# Encrypt a file -> taxes-2025.pdf.radlock
+radlock encrypt taxes-2025.pdf
+
+# Encrypt a folder and remove the original once verified
+radlock encrypt .\Journal --delete-original
+
+# Decrypt to a specific location
+radlock decrypt Journal.radlock -o D:\Restore\Journal
+```
+
+| Flag | Meaning |
+|------|---------|
+| `-o`, `--output` | Where to write. Default: add `.radlock` when encrypting, remove it when decrypting. |
+| `-f`, `--force` | Overwrite an existing output file. |
+| `--delete-original` | Delete the original after the encrypted copy is written and verified. |
+
+Run `radlock --help` or `radlock <command> --help` for details.
+
+> The examples assume `radlock` is on your `PATH`. `install-menu` puts it in
+> `%LOCALAPPDATA%\Programs\Radlock`; add that folder to your `PATH`, or run
+> `cargo install --path .` to install it into Cargo's bin folder, or use the full path.
+
+## Security
+
+### What Radlock protects against
+
+- **Someone getting your files**: a lost laptop, a stolen USB stick, a cloud folder,
+  a shared computer. Without the password, a `.radlock` file reveals nothing but its
+  approximate size.
+- **Tampering and corruption**: any change to an encrypted file, including cutting off
+  the end or rearranging pieces of it, is detected and decryption refuses to continue.
+- **Password guessing**: passwords are processed with Argon2id (64 MiB of memory and
+  3 passes per guess), which makes large-scale guessing slow and expensive,
+  especially on GPUs.
+
+### What it does *not* protect against
+
+- **A weak password.** No encryption can save a guessable password. Use something long
+  and unique; Radlock warns you below 12 characters.
+- **Malware or someone with access to your unlocked computer.** While a folder is
+  decrypted, its files are ordinary files on disk.
+- **Leftover copies.** Deleting the original is a normal delete, not a secure wipe.
+  On SSDs in particular, deleted data may be recoverable with forensic tools. For the
+  strongest protection, create sensitive files inside an encrypted folder session from
+  the start, or use full-disk encryption (BitLocker) as well.
+- **Forgetting your password.** There is no backdoor and no recovery.
+
+### Under the hood
+
+| | |
+|---|---|
+| Encryption | XChaCha20-Poly1305 (authenticated encryption) |
+| Streaming | STREAM construction, 64 KiB chunks. Each chunk is individually authenticated, and its position and a "last chunk" flag are bound into the nonce, so reordering, dropping, or truncating chunks is detected. |
+| Key derivation | Argon2id, 64 MiB memory, 3 iterations, 4 lanes, random 16-byte salt per file |
+| Header | Authenticated as associated data on every chunk. Parameters are range-checked before use, so a malicious file can't make the app allocate huge amounts of memory. |
+| Randomness | Operating system CSPRNG |
+| Folders | Packed into a tar archive, then encrypted as one stream |
+| Secrets in memory | Password and key are wiped from memory when no longer needed (best effort) |
+
+The complete file format is documented in [CONTEXT.md](CONTEXT.md).
+
+> **Honest disclaimer:** Radlock is built on well-established, audited Rust
+> cryptography libraries ([RustCrypto](https://github.com/RustCrypto)), but
+> Radlock itself has **not** been independently audited. For high-stakes use,
+> consider an established tool such as [age](https://github.com/FiloSottile/age).
+> Always keep backups of anything important.
+
+## Troubleshooting & FAQ
+
+**I don't see "Encrypt with Radlock" when I right-click.**
+On Windows 11, choose **Show more options** or Shift+right-click. If it's still
+missing, run `radlock install-menu` again.
+
+**`.radlock` files still have a blank icon.**
+Windows caches icons. Close and reopen the Explorer window; if that doesn't help,
+restart Explorer (Task Manager → Windows Explorer → Restart) or sign out and back in.
+
+**Double-clicking a `.radlock` file opens a different program.**
+You (or another app) chose a default with *Open with → Always*. Windows lets only you
+change that: right-click the file → **Open with** → **Choose another app** →
+*Radlock*, and tick *Always*.
+
+**"Wrong password or file is corrupted"**
+Either the password is wrong or the file has been damaged or modified. Radlock
+can't tell these apart by design (telling them apart would help attackers). Nothing
+is written when this happens.
+
+**"Output already exists"**
+There's already a file or folder where Radlock wants to write, often the
+original sitting next to the `.radlock`. Tick **Overwrite output if it exists** (files
+only), move the existing item, or pick a different output with `-o`.
+
+**"Close these files first" / "The folder is still in use"**
+Another program has a file in that folder open, or a terminal's current directory is
+inside it. Close it and try again. Nothing was changed.
+
+**Can I open `.radlock` files on another computer?**
+Yes. Build Radlock there and decrypt. The file contains everything needed except
+your password.
+
+**Does it work on macOS or Linux?**
+The command-line tool and the file format are cross-platform, but Radlock is
+developed and tested on Windows. Explorer integration is Windows-only.
+
+**Can I encrypt several files at once?**
+Put them in a folder and encrypt the folder. (Selecting multiple files in Explorer
+opens one password window per file.)
+
+## Uninstalling
+
+```powershell
+radlock uninstall-menu
+```
+
+This removes the right-click entries, the `.radlock` association and icon, and the
+installed programs. If a `.radlock` file type existed before you installed Radlock,
+it's restored. If Windows can't delete the program you're running the command from,
+it tells you the path to remove by hand.
+
+Your `.radlock` files are **not** touched. Decrypt anything you still need first, or keep a
+copy of Radlock around to do so later.
+
+## For developers
+
+```powershell
+cargo test --release                          # full test suite
+cargo test --release -- --ignored             # + 100 MB large-file test
+cargo clippy --all-targets                    # lints
+cargo build --release --no-default-features   # CLI only, without the GUI
+```
+
+The test suite covers round-trips of many sizes, wrong passwords, tampering with every
+part of the file, truncation, reordering, appended data, folder sessions, files in use,
+and the delete-original flow.
+
+```
+src/
+├── main.rs       command-line entry point
+├── cli.rs        argument definitions
+├── lib.rs        library root
+├── header.rs     file header encode / decode / validation
+├── kdf.rs        Argon2id key derivation
+├── stream.rs     chunked streaming encryption (STREAM)
+├── ops.rs        encrypt / decrypt / relock / delete-original
+├── shell.rs      Windows Explorer integration
+├── error.rs      error types
+└── bin/gui.rs    password window (egui)
+assets/           icons and the script that generates them
+tests/            integration tests
+```
+
+Design notes, the on-disk format, and the roadmap live in [CONTEXT.md](CONTEXT.md).
+The icons are generated by [`assets/make_icons.py`](assets/make_icons.py) (requires
+Pillow); re-run it after editing, then rebuild.
+
+Contributions are welcome. Please run the tests and clippy before opening a pull
+request, and describe security-relevant changes carefully.
+
+## License
+
+[MIT](LICENSE) © 2026 Chris Casella
