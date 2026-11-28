@@ -129,8 +129,9 @@ can be fully undone with [`uninstall-menu`](#uninstalling).
 ### Encrypt a file or folder
 
 1. Right-click the file or folder → **Encrypt with Radlock**.
-2. Enter a password twice. Tick **Show password** if you want to see what you're typing.
-3. Optionally tick **Delete original after encrypting**.
+2. Enter a password twice. Click **Show** if you want to see what you're typing. The
+   strength bar is a rough guide: longer is better.
+3. Optionally tick **Delete the original after encrypting**.
 4. Click **Encrypt**.
 
 You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next to the
@@ -140,7 +141,7 @@ You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next t
 > be recovered by anyone, including you. Use a password manager.
 
 <p align="center">
-  <img src="assets/screenshot-encrypt.png" width="442" alt="The Radlock Encrypt window">
+  <img src="assets/screenshot-encrypt.png" width="462" alt="The Radlock Encrypt window">
 </p>
 
 ### Decrypt
@@ -149,7 +150,7 @@ Double-click the `.radlock` file (or right-click → **Decrypt with Radlock**), 
 the password, and click **Decrypt**. The original file or folder reappears next to it.
 
 <p align="center">
-  <img src="assets/screenshot-decrypt.png" width="442" alt="The Radlock Decrypt window">
+  <img src="assets/screenshot-decrypt.png" width="462" alt="The Radlock Decrypt window">
 </p>
 
 ### Unlocked folder sessions
@@ -157,7 +158,7 @@ the password, and click **Decrypt**. The original file or folder reappears next 
 When you decrypt a **folder**, the window stays open and the folder opens in Explorer:
 
 <p align="center">
-  <img src="assets/screenshot-decrypted-folder.png" width="482" alt="The Radlock window for an unlocked folder, with Close and Encrypt and Open folder buttons">
+  <img src="assets/screenshot-decrypted-folder.png" width="462" alt="The Radlock window for an unlocked folder, with Close and Encrypt and Open folder buttons">
 </p>
 
 Edit, add, or delete files as you like. When you're done, click **Close and Encrypt**:
@@ -179,9 +180,9 @@ files exposed.
 
 | Option | What it does |
 |--------|--------------|
-| Show password | Reveals what you've typed |
-| Overwrite output if it exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
-| Delete original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
+| Show / Hide | Reveals or hides what you've typed |
+| Overwrite output if it already exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
+| Delete the original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
 
 Keyboard: **Enter** moves to the next field or submits; **Esc** cancels.
 
