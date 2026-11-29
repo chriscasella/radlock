@@ -165,9 +165,39 @@ fn body_reader<R: Read>(
     Ok(reader)
 }
 
+/// What an encrypted file holds and needs, read from its header alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfo {
+    pub kind: PayloadKind,
+    pub needs_keyfile: bool,
+}
+
+/// Reads `input`'s header (no password needed).
+pub fn inspect(input: &Path) -> Result<FileInfo> {
+    let (header, _) = open_encrypted(input)?;
+    Ok(FileInfo {
+        kind: header.kind(),
+        needs_keyfile: header.needs_keyfile(),
+    })
+}
+
 /// True if decrypting `input` needs a keyfile (reads only the header).
 pub fn needs_keyfile(input: &Path) -> Result<bool> {
-    Ok(open_encrypted(input)?.0.needs_keyfile())
+    Ok(inspect(input)?.needs_keyfile)
+}
+
+/// `path` if nothing exists there, otherwise the first free `name (2)`, `name (3)`, ...
+/// alongside it (the extension, if any, is kept after the number).
+pub fn free_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    (2u32..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){}", ext.as_deref().unwrap_or(""))))
+        .find(|p| !p.exists())
+        .expect("some numbered name is free")
 }
 
 /// Decrypts a `.radlock` file to a file or folder (depending on what was encrypted).

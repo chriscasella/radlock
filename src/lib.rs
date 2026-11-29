@@ -15,5 +15,5 @@ pub use header::{KdfParams, PayloadKind};
 pub use keys::{keyfile_hash, Credentials};
 pub use ops::{
     change_credentials, decrypt_path, encrypt_and_delete, encrypt_path, find_files_in_use,
-    needs_keyfile, relock_folder, verify_path, EncryptOptions,
+    free_path, inspect, needs_keyfile, relock_folder, verify_path, EncryptOptions, FileInfo,
 };

@@ -637,3 +637,54 @@ mod v1_compat {
         ));
     }
 }
+
+mod existing_folder {
+    use super::*;
+    use radlock::{free_path, inspect, PayloadKind};
+
+    #[test]
+    fn inspect_reads_kind_and_keyfile_need() {
+        let (dir, file_enc) = encrypted(10);
+        let info = inspect(&file_enc).unwrap();
+        assert_eq!((info.kind, info.needs_keyfile), (PayloadKind::File, false));
+
+        let src = dir.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        let key = dir.path().join("k");
+        fs::write(&key, b"k").unwrap();
+        let creds = Credentials::with_keyfile(PASSWORD, &key).unwrap();
+        let enc = encrypt_path(&src, None, &creds, &opts()).unwrap();
+        let info = inspect(&enc).unwrap();
+        assert_eq!((info.kind, info.needs_keyfile), (PayloadKind::Folder, true));
+    }
+
+    #[test]
+    fn free_path_numbers_clashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Test Folder");
+        assert_eq!(free_path(&folder), folder);
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(dir.path().join("Test Folder (2)")).unwrap();
+        assert_eq!(free_path(&folder), dir.path().join("Test Folder (3)"));
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(free_path(&file), dir.path().join("notes (2).txt"));
+    }
+
+    #[test]
+    fn existing_folder_is_never_replaced_but_free_name_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Test Folder");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let enc = encrypt_path(&src, None, &pw(), &opts()).unwrap();
+        assert!(matches!(
+            decrypt_path(&enc, None, &pw(), true),
+            Err(Error::OutputExists(_))
+        ));
+        let out = free_path(&src);
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"alpha", "original untouched");
+    }
+}
