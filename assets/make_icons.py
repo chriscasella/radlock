@@ -2,9 +2,11 @@
 
 Outputs (next to this script):
   radlock-file.ico   icon for .radlock files (document + lock badge)
+  radlock-folder.ico icon for .radlock files that hold a folder (folder + lock badge),
+                     picked per file by the icon handler in shell-ext
   app.ico        program icon, embedded into the .exe by build.rs
   app-128.rgba   raw 128x128 RGBA for the window title bar / taskbar
-  icon.png, radlock-file-128.png   PNGs for the README
+  icon.png, radlock-file-128.png, radlock-folder-128.png   PNGs for the README
   preview.png    contact sheet of every size on light and dark backgrounds
 
 Each size is drawn separately at 4x and downsampled, and small sizes drop detail,
@@ -24,6 +26,8 @@ INK = (11, 16, 38)
 PAGE = (248, 250, 252)
 PAGE_EDGE = (100, 116, 139)
 FOLD = (203, 213, 225)
+FOLDER_FRONT_TOP = (226, 232, 240)
+FOLDER_FRONT_BOTTOM = (186, 198, 214)
 TILE_A = (12, 18, 46)
 TILE_B = (59, 31, 120)
 
@@ -155,6 +159,12 @@ def draw_file_icon(size):
             y += bar_h + 0.05 * n
 
     # Lock badge over the bottom-right, with a dark ring so it pops off the page.
+    lock_badge(img, n, detail)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def lock_badge(img, n, detail):
+    """The lock badge both document icons share, bottom-right with a dark ring."""
     lb = (0.40 * n, 0.40 * n, 0.99 * n, 0.99 * n) if detail >= 1 else (0.30 * n, 0.30 * n, 1.0 * n, 1.0 * n)
     m, _ = lock_mask(n, lb, detail)
     ring = m.filter(ImageFilter.MaxFilter(2 * max(1, round(n * (0.02 if detail else 0.035))) + 1))
@@ -163,6 +173,52 @@ def draw_file_icon(size):
     img.alpha_composite(ring_layer)
     paint_lock(img, lb, detail, glow=False)
 
+
+def draw_folder_icon(size):
+    n = size * SS
+    detail = detail_for(size)
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    outline = max(SS, round(n / 64))
+
+    # Back panel with a tab (slate), then a lighter front panel lower down.
+    x0, x1 = 0.03 * n, 0.97 * n
+    top, bottom = 0.16 * n, 0.88 * n
+    r = 0.06 * n
+    tab_w, tab_h = 0.38 * n, 0.09 * n
+    d.rounded_rectangle([x0, top, x1, bottom], radius=r, fill=PAGE_EDGE)
+    d.rounded_rectangle([x0, top - tab_h, x0 + tab_w, top + r], radius=r * 0.8, fill=PAGE_EDGE)
+    d.polygon([(x0 + tab_w - r, top - tab_h), (x0 + tab_w + 0.07 * n, top),
+               (x0 + tab_w - r, top)], fill=PAGE_EDGE)
+    ft = top + 0.12 * n
+    front = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(front).rounded_rectangle([x0, ft, x1, bottom], radius=r, fill=255)
+    inner = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(inner).rounded_rectangle(
+        [x0 + outline, ft + outline, x1 - outline, bottom - outline],
+        radius=max(0.0, r - outline), fill=255)
+    edge = Image.new("RGBA", (n, n), PAGE_EDGE + (0,))
+    edge.putalpha(front)
+    img.alpha_composite(edge)
+    face = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    face.paste(gradient(n, round(bottom - ft), FOLDER_FRONT_TOP, FOLDER_FRONT_BOTTOM), (0, round(ft)))
+    face.putalpha(inner)
+    img.alpha_composite(face)
+
+    # "Scrambled" bars, like the file icon's text (large sizes only).
+    if detail >= 2:
+        bar_h = 0.045 * n
+        y = ft + 0.10 * n
+        for i, row in enumerate([[0.14, 0.06, 0.10], [0.08, 0.12]]):
+            x = x0 + 0.09 * n
+            col = tuple(round(a + (b - a) * i / 3) for a, b in zip(VIOLET, (148, 163, 184)))
+            for wfrac in row:
+                w = wfrac * n
+                d.rounded_rectangle([x, y, x + w, y + bar_h], radius=bar_h / 2, fill=col)
+                x += w + 0.025 * n
+            y += bar_h + 0.05 * n
+
+    lock_badge(img, n, detail)
     return img.resize((size, size), Image.LANCZOS)
 
 
@@ -214,17 +270,16 @@ def save_ico(path, draw):
     return imgs
 
 
-def preview(file_imgs, app_imgs):
+def preview(file_imgs, folder_imgs, app_imgs):
     show = [16, 24, 32, 48, 64, 128, 256]
     pick = lambda imgs: [i for i in imgs if i.size[0] in show]
     pad = 16
     width = sum(show) + pad * (len(show) + 1)
     row_h = 256 + pad * 2
-    sheet = Image.new("RGBA", (width, row_h * 4), (0, 0, 0, 255))
-    for r, (bg, imgs) in enumerate([
-        ((243, 244, 246), pick(file_imgs)), ((32, 32, 36), pick(file_imgs)),
-        ((243, 244, 246), pick(app_imgs)), ((32, 32, 36), pick(app_imgs)),
-    ]):
+    rows = [(bg, pick(imgs)) for imgs in (file_imgs, folder_imgs, app_imgs)
+            for bg in ((243, 244, 246), (32, 32, 36))]
+    sheet = Image.new("RGBA", (width, row_h * len(rows)), (0, 0, 0, 255))
+    for r, (bg, imgs) in enumerate(rows):
         band = Image.new("RGBA", (width, row_h), bg + (255,))
         x = pad
         for im in imgs:
@@ -236,13 +291,15 @@ def preview(file_imgs, app_imgs):
 
 if __name__ == "__main__":
     f = save_ico(HERE / "radlock-file.ico", draw_file_icon)
+    fo = save_ico(HERE / "radlock-folder.ico", draw_folder_icon)
     a = save_ico(HERE / "app.ico", draw_app_icon)
     (HERE / "app-128.rgba").write_bytes(draw_app_icon(128).tobytes())
     draw_app_icon(128).save(HERE / "icon.png")          # README header
     draw_file_icon(128).save(HERE / "radlock-file-128.png")
-    preview(f, a)
+    draw_folder_icon(128).save(HERE / "radlock-folder-128.png")
+    preview(f, fo, a)
     # Zoomed small sizes (nearest-neighbour) to check pixel legibility.
-    small = [i for i in f + a if i.size[0] <= 32]
+    small = [i for i in f + fo + a if i.size[0] <= 32]
     z = 6
     zoom = Image.new("RGBA", (sum(i.size[0] * z + 12 for i in small) + 12, 32 * z + 24), (200, 200, 205, 255))
     x = 12
@@ -250,4 +307,4 @@ if __name__ == "__main__":
         zoom.alpha_composite(i.resize((i.size[0] * z,) * 2, Image.NEAREST), (x, 12))
         x += i.size[0] * z + 12
     zoom.convert("RGB").save(HERE / "preview-small.png")
-    print("wrote radlock-file.ico, app.ico, app-128.rgba, preview.png")
+    print("wrote radlock-file.ico, radlock-folder.ico, app.ico, app-128.rgba, preview.png")

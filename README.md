@@ -138,7 +138,7 @@ This:
 - copies the programs to `%LOCALAPPDATA%\Programs\Radlock`
 - adds **Encrypt with Radlock** to the right-click menu for files and folders
 - adds **Decrypt with Radlock** for `.radlock` files and makes double-click open them
-- gives `.radlock` files their own icon
+- gives `.radlock` files their own icon, with a folder version for encrypted folders
 
 It only touches your own user account, apart from the one optional approval prompt on
 Windows 11 [explained below](#troubleshooting--faq). It can
@@ -462,7 +462,7 @@ Updates don't ask again unless the package itself changed. Uninstalling asks onc
 to remove the certificate; if you decline, it stays behind but can't be used for
 anything. Declining at install is fine too: you just get the classic menu.
 
-**`.radlock` files still have a blank icon.**
+**`.radlock` files still have a blank or old icon.**
 Windows caches icons. Close and reopen the Explorer window; if that doesn't help,
 restart Explorer (Task Manager → Windows Explorer → Restart) or sign out and back in.
 

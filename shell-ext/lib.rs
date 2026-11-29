@@ -7,6 +7,11 @@
 //!
 //! The DLL does no cryptography. "Invoke" just starts `radlock-gui.exe <verb> <path>`
 //! (found next to this DLL) once per selected item, like the classic registry verbs.
+//!
+//! It also holds the `.radlock` **icon handler** (`IExtractIconW`, registered per user
+//! by the installer): an encrypted folder and an encrypted file are both `.radlock`
+//! files, so it reads the payload-kind byte from each file's header to pick the
+//! folder or file icon.
 #![cfg(windows)]
 #![allow(non_snake_case)]
 // COM method names
@@ -14,6 +19,7 @@
 #![allow(unknown_lints, linker_messages)]
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
@@ -21,12 +27,17 @@ use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOTIMPL, E_POINTER, HINSTANCE, HMODULE,
     S_FALSE, S_OK,
 };
-use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::{
+    CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl, IPersistFile, IPersistFile_Impl,
+    IPersist_Impl, STGM,
+};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::Shell::{
-    IEnumExplorerCommand, IExplorerCommand, IExplorerCommand_Impl, IShellItemArray, SHStrDupW,
-    ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, SIGDN_FILESYSPATH,
+    IEnumExplorerCommand, IExplorerCommand, IExplorerCommand_Impl, IExtractIconW,
+    IExtractIconW_Impl, IShellItemArray, SHStrDupW, ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN,
+    GIL_ASYNC, GIL_PERINSTANCE, SIGDN_FILESYSPATH,
 };
 use windows_core::{implement, IUnknown, Interface, Ref, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -34,6 +45,15 @@ use windows_core::{implement, IUnknown, Interface, Ref, BOOL, GUID, HRESULT, PCW
 const CLSID_ENCRYPT: GUID = GUID::from_u128(0x57508ea2_a053_4d15_91d7_265a625de942);
 /// Must match `CLSID_DECRYPT` in src/shell/package.rs.
 const CLSID_DECRYPT: GUID = GUID::from_u128(0xdce9ee82_4ce6_46aa_a6ab_49a1201f6196);
+/// `.radlock` icon handler. Must match `ICON_HANDLER_CLSID` in src/shell.rs.
+const CLSID_ICON: GUID = GUID::from_u128(0xe610efff_50d0_48e0_9de1_95eda9bf9c3d);
+
+/// "Call me again without GIL_ASYNC" (winerror.h; not in the windows crate's Shell module).
+const E_PENDING: HRESULT = HRESULT(0x8000_000A_u32 as i32);
+
+/// Icons the installer writes next to this DLL.
+const FILE_ICON: &str = "radlock-file.ico";
+const FOLDER_ICON: &str = "radlock-folder.ico";
 
 const GUI_EXE: &str = "radlock-gui.exe";
 const EXT: &str = "radlock";
@@ -206,9 +226,173 @@ impl IExplorerCommand_Impl for Command_Impl {
     }
 }
 
+// ---------------------------------------------------------------------------
+// .radlock icon handler
+// ---------------------------------------------------------------------------
+
+/// Header byte 6 is the payload kind in every format version: 0 = file, 1 = folder.
+const KIND_OFFSET: usize = 6;
+const KIND_FOLDER: u8 = 1;
+
+/// True if `path` is a Radlock file holding a folder. Reads 7 bytes, but never opens
+/// files that aren't stored locally (cloud placeholders, offline files): opening those
+/// would download them just to draw an icon.
+fn is_encrypted_folder(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let remote =
+        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if meta.file_attributes() & remote != 0 {
+        return false;
+    }
+    let mut head = [0u8; KIND_OFFSET + 1];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && &head[..4] == b"RDLK"
+        && head[KIND_OFFSET] == KIND_FOLDER
+}
+
+/// Explorer gives it a `.radlock` path (IPersistFile::Load), then asks which icon to
+/// show (IExtractIconW::GetIconLocation).
+#[implement(IExtractIconW, IPersistFile)]
+struct IconHandler {
+    path: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl IconHandler {
+    fn new() -> Self {
+        REFS.fetch_add(1, Ordering::SeqCst);
+        Self {
+            path: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for IconHandler {
+    fn drop(&mut self) {
+        REFS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl IExtractIconW_Impl for IconHandler_Impl {
+    fn GetIconLocation(
+        &self,
+        flags: u32,
+        out: PWSTR,
+        cap: u32,
+        index: *mut i32,
+        out_flags: *mut u32,
+    ) -> windows_core::Result<()> {
+        // Reading the header touches the disk; let Explorer call again off its UI thread.
+        if flags & GIL_ASYNC != 0 {
+            return Err(E_PENDING.into());
+        }
+        if out.is_null() || index.is_null() || out_flags.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let path = self
+            .path
+            .lock()
+            .map_err(|_| E_POINTER)?
+            .clone()
+            .ok_or(E_POINTER)?;
+        let icon = if is_encrypted_folder(&path) {
+            FOLDER_ICON
+        } else {
+            FILE_ICON
+        };
+        let location = dll_dir().ok_or(E_NOTIMPL)?.join(icon);
+        let wide: Vec<u16> = location.as_os_str().encode_wide().chain(Some(0)).collect();
+        if wide.len() > cap as usize {
+            return Err(E_POINTER.into());
+        }
+        // SAFETY: `out` holds `cap` u16s (checked above); index/out_flags are non-null.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), out.0, wide.len());
+            *index = 0;
+            // Each file can differ, but the icon itself is cached by location.
+            *out_flags = GIL_PERINSTANCE;
+        }
+        Ok(())
+    }
+
+    fn Extract(
+        &self,
+        _file: &PCWSTR,
+        _index: u32,
+        _large: *mut HICON,
+        _small: *mut HICON,
+        _sizes: u32,
+    ) -> windows_core::Result<()> {
+        // S_FALSE: "extract it yourself from the location I gave".
+        Err(S_FALSE.into())
+    }
+}
+
+impl IPersist_Impl for IconHandler_Impl {
+    fn GetClassID(&self) -> windows_core::Result<GUID> {
+        Ok(CLSID_ICON)
+    }
+}
+
+impl IPersistFile_Impl for IconHandler_Impl {
+    fn IsDirty(&self) -> HRESULT {
+        S_FALSE
+    }
+
+    fn Load(&self, file: &PCWSTR, _mode: STGM) -> windows_core::Result<()> {
+        if file.is_null() {
+            return Err(E_POINTER.into());
+        }
+        // SAFETY: COM passes a NUL-terminated path.
+        let path = unsafe { file.to_string() }.map_err(|_| E_POINTER)?;
+        *self.path.lock().map_err(|_| E_POINTER)? = Some(PathBuf::from(path));
+        Ok(())
+    }
+
+    fn Save(&self, _file: &PCWSTR, _remember: BOOL) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn SaveCompleted(&self, _file: &PCWSTR) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn GetCurFile(&self) -> windows_core::Result<PWSTR> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM plumbing
+// ---------------------------------------------------------------------------
+
+/// What a class factory creates.
+#[derive(Clone, Copy)]
+enum Class {
+    Command(Verb),
+    Icon,
+}
+
+impl Class {
+    fn from_clsid(clsid: &GUID) -> Option<Self> {
+        if *clsid == CLSID_ICON {
+            return Some(Class::Icon);
+        }
+        Verb::from_clsid(clsid).map(Class::Command)
+    }
+}
+
 #[implement(IClassFactory)]
 struct Factory {
-    verb: Verb,
+    class: Class,
 }
 
 impl IClassFactory_Impl for Factory_Impl {
@@ -226,9 +410,12 @@ impl IClassFactory_Impl for Factory_Impl {
         if outer.is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let cmd: IExplorerCommand = Command::new(self.verb).into();
+        let obj: IUnknown = match self.class {
+            Class::Command(verb) => IExplorerCommand::from(Command::new(verb)).cast()?,
+            Class::Icon => IExtractIconW::from(IconHandler::new()).cast()?,
+        };
         // SAFETY: riid/ppv are valid per the checks above.
-        unsafe { cmd.query(riid, ppv).ok() }
+        unsafe { obj.query(riid, ppv).ok() }
     }
 
     fn LockServer(&self, lock: BOOL) -> windows_core::Result<()> {
@@ -264,10 +451,10 @@ unsafe extern "system" fn DllGetClassObject(
     if clsid.is_null() || riid.is_null() {
         return E_POINTER;
     }
-    let Some(verb) = Verb::from_clsid(&*clsid) else {
+    let Some(class) = Class::from_clsid(&*clsid) else {
         return CLASS_E_CLASSNOTAVAILABLE;
     };
-    let factory: IClassFactory = Factory { verb }.into();
+    let factory: IClassFactory = Factory { class }.into();
     factory.query(riid, ppv)
 }
 
@@ -304,6 +491,25 @@ mod tests {
         assert!(!Verb::Encrypt.applies_to(&[]));
         assert!(!Verb::Encrypt.applies_to(&vec![plain; MAX_ITEMS as usize + 1]));
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn icon_handler_tells_folders_from_files() {
+        let dir = std::env::temp_dir().join(format!("radlock-icon-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // v2 and v1 headers both keep the payload kind at byte 6.
+        assert!(is_encrypted_folder(&write("f2.radlock", b"RDLK\x02\x01\x01\x00rest")));
+        assert!(is_encrypted_folder(&write("f1.radlock", b"RDLK\x01\x01\x01\x00rest")));
+        assert!(!is_encrypted_folder(&write("file.radlock", b"RDLK\x02\x01\x00\x00rest")));
+        assert!(!is_encrypted_folder(&write("junk.radlock", b"not radlock")));
+        assert!(!is_encrypted_folder(&write("short.radlock", b"RDLK")));
+        assert!(!is_encrypted_folder(&dir.join("missing.radlock")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
