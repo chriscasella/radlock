@@ -2617,9 +2617,18 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "windows 0.61.3",
  "winreg",
  "winresource",
  "zeroize",
+]
+
+[[package]]
+name = "radlock-shell"
+version = "0.2.0"
+dependencies = [
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

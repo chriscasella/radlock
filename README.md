@@ -84,8 +84,14 @@ Argon2id).
 2. Extract the zip.
 3. Double-click **radlock-gui.exe** and click **Install**.
 
-That's it. Radlock installs for your account only, and no administrator rights are
-needed. You can delete the downloaded files afterwards.
+That's it. Radlock installs for your account only. You can delete the downloaded
+files afterwards.
+
+> **Windows 11:** during install, Windows asks once for administrator approval
+> (a prompt for **CertUtil**, from Microsoft). Approve it and **Encrypt with Radlock**
+> appears directly on the right-click menu. Decline it and everything still works, but
+> the entries are under **Show more options** (or **Shift**+right-click). See
+> [Why the approval prompt?](#troubleshooting--faq)
 
 > **"Windows protected your PC"?** Click **More info** and then **Run anyway**.
 > Radlock isn't code-signed yet, so Windows SmartScreen doesn't recognise it. Each
@@ -109,12 +115,13 @@ Download or clone this repository, open a terminal in its folder, and run:
 cargo build --release
 ```
 
-This creates two programs in `target\release\`:
+This creates these in `target\release\`:
 
-| Program | What it is |
-|---------|------------|
+| File | What it is |
+|------|------------|
 | `radlock.exe` | Command-line tool |
 | `radlock-gui.exe` | The password window used by Explorer |
+| `radlock_shell.dll` | Windows 11 right-click menu entry (see below) |
 
 #### 3. Add it to Explorer (Windows)
 
@@ -124,21 +131,23 @@ This creates two programs in `target\release\`:
 
 This:
 
-- copies both programs to `%LOCALAPPDATA%\Programs\Radlock`
+- copies the programs to `%LOCALAPPDATA%\Programs\Radlock`
 - adds **Encrypt with Radlock** to the right-click menu for files and folders
 - adds **Decrypt with Radlock** for `.radlock` files and makes double-click open them
 - gives `.radlock` files their own icon
 
-It only touches your own user account. **No administrator rights are needed**, and it
-can be fully undone with [`uninstall-menu`](#uninstalling).
+It only touches your own user account, apart from the one optional approval prompt on
+Windows 11 [explained below](#troubleshooting--faq). It can
+be fully undone with [`uninstall-menu`](#uninstalling).
 
 > **Updating:** after pulling new changes, run `cargo build --release` and then
 > `install-menu` again to copy the new version into place.
 
 ## Using Radlock in Explorer
 
-> **Windows 11:** Radlock's entries appear in the classic menu. Right-click and
-> choose **Show more options**, or hold **Shift** while right-clicking.
+> **Windows 11:** if you approved the prompt during install, Radlock's entries are on
+> the main right-click menu. Otherwise choose **Show more options**, or hold **Shift**
+> while right-clicking.
 
 ### Encrypt a file or folder
 
@@ -287,7 +296,22 @@ The complete file format is documented in [CONTEXT.md](CONTEXT.md).
 
 **I don't see "Encrypt with Radlock" when I right-click.**
 On Windows 11, choose **Show more options** or Shift+right-click. If it's still
-missing, run `radlock install-menu` again.
+missing, run `radlock install-menu` again. To move it onto the main menu, run
+`install-menu` again and approve the prompt.
+
+**Why does install ask for administrator approval?**
+Windows 11 only puts an app's commands on the main right-click menu if they come from
+a *signed* app package, and only trusts a package's certificate when it's trusted
+for the whole PC. Radlock doesn't have a commercial code-signing certificate, so the
+installer makes a single-use one on your PC, signs a tiny package with it (just a
+manifest pointing at `radlock_shell.dll`), and **deletes the certificate's private key
+straight away**. The prompt is Windows' own `certutil` adding that now-keyless
+certificate to *Trusted People*. Because nobody holds the key, the certificate can't
+be used to sign anything else.
+
+Updates don't ask again unless the package itself changed. Uninstalling asks once more,
+to remove the certificate; if you decline, it stays behind but can't be used for
+anything. Declining at install is fine too: you just get the classic menu.
 
 **`.radlock` files still have a blank icon.**
 Windows caches icons. Close and reopen the Explorer window; if that doesn't help,
@@ -334,7 +358,8 @@ radlock uninstall-menu
 ```
 
 This removes the right-click entries, the `.radlock` association and icon, and the
-installed programs. If a `.radlock` file type existed before you installed Radlock,
+installed programs. If the Windows 11 menu was set up, it also asks for approval to
+remove Radlock's signing certificate. If a `.radlock` file type existed before you installed Radlock,
 it's restored. If Windows can't delete the program you're running the command from,
 it tells you the path to remove by hand.
 
@@ -364,8 +389,10 @@ src/
 ├── stream.rs     chunked streaming encryption (STREAM)
 ├── ops.rs        encrypt / decrypt / relock / delete-original
 ├── shell.rs      Windows Explorer integration
+├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types
 └── bin/gui.rs    password window (egui)
+shell-ext/        radlock_shell.dll: the IExplorerCommand menu handler
 assets/           icons and the script that generates them
 tests/            integration tests
 ```

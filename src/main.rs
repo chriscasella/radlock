@@ -65,10 +65,21 @@ fn run(cli: Cli) -> Result<()> {
         }
         #[cfg(windows)]
         Command::InstallMenu => {
-            let dir = radlock::shell::install()?;
-            eprintln!("Installed to {}", dir.display());
+            use radlock::shell::Menu;
+            let installed = radlock::shell::install()?;
+            eprintln!("Installed to {}", installed.dir.display());
             eprintln!("Right-click a file or folder -> \"Encrypt with Radlock\".");
-            eprintln!("On Windows 11 it is under \"Show more options\" (or Shift+right-click).");
+            match installed.menu {
+                Menu::Modern => {}
+                Menu::Classic { fallback_reason } => {
+                    if let Some(why) = fallback_reason {
+                        eprintln!("note: the Windows 11 top-level menu entry is unavailable: {why}");
+                    }
+                    eprintln!(
+                        "On Windows 11 it is under \"Show more options\" (or Shift+right-click)."
+                    );
+                }
+            }
         }
         #[cfg(windows)]
         Command::UninstallMenu => {

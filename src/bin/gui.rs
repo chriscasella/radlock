@@ -1084,6 +1084,8 @@ impl eframe::App for Usage {
 struct Setup {
     logo: TextureHandle,
     installed: bool,
+    /// The entry is on Windows 11's top-level menu (not under "Show more options").
+    modern_menu: bool,
     /// (success, message) from the last action.
     status: Option<(bool, String)>,
 }
@@ -1094,19 +1096,30 @@ impl Setup {
         Self {
             logo,
             installed: radlock::shell::is_installed(),
+            modern_menu: radlock::shell::package::is_registered(),
             status: None,
         }
     }
 
     fn install(&mut self) {
         self.status = Some(match radlock::shell::install() {
-            Ok(dir) => {
+            Ok(done) => {
                 self.installed = true;
+                self.modern_menu = done.menu == radlock::shell::Menu::Modern;
+                let note = match done.menu {
+                    radlock::shell::Menu::Modern => String::new(),
+                    radlock::shell::Menu::Classic {
+                        fallback_reason: Some(why),
+                    } => format!(
+                        "\nThe menu entry is under \"Show more options\" ({why})."
+                    ),
+                    radlock::shell::Menu::Classic { .. } => String::new(),
+                };
                 (
                     true,
                     format!(
-                        "Installed to {}.\nYou can delete the downloaded files now.",
-                        dir.display()
+                        "Installed to {}.{note}\nYou can delete the downloaded files now.",
+                        done.dir.display()
                     ),
                 )
             }
@@ -1118,6 +1131,7 @@ impl Setup {
         self.status = Some(match radlock::shell::uninstall() {
             Ok(left) if left.is_empty() => {
                 self.installed = false;
+                self.modern_menu = false;
                 (
                     true,
                     "Radlock was removed. Your .radlock files were not touched.".into(),
@@ -1125,6 +1139,7 @@ impl Setup {
             }
             Ok(left) => {
                 self.installed = false;
+                self.modern_menu = false;
                 let dir = left[0]
                     .parent()
                     .map(|d| d.display().to_string())
@@ -1178,7 +1193,8 @@ impl eframe::App for Setup {
                     step(
                         ui,
                         "Right-click a file or folder, then Encrypt with Radlock",
-                        Some("On Windows 11: Show more options, or Shift+right-click"),
+                        (!self.modern_menu)
+                            .then_some("On Windows 11: Show more options, or Shift+right-click"),
                     );
                     step(ui, "Double-click a .radlock file to decrypt it", None);
                 } else {
@@ -1189,7 +1205,7 @@ impl eframe::App for Setup {
                     );
                     ui.label(
                         RichText::new(
-                            "Installs for your account only. No administrator rights needed.",
+                            "Installs for your account only. On Windows 11, approve the                              CertUtil prompt to put Radlock on the main right-click menu.",
                         )
                         .small()
                         .color(palette::TEXT_FAINT),
