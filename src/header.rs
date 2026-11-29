@@ -1,4 +1,4 @@
-//! Fixed 59-byte file header. See CONTEXT.md Â§3 for the layout.
+//! Fixed 59-byte file header. See "File format" in README.md for the layout.
 
 use crate::error::{Error, Result};
 use std::io::Read;
