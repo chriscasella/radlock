@@ -43,6 +43,17 @@ pub enum Error {
     FilesInUse(Vec<PathBuf>),
 
     #[error(
+        "the encrypted folder contains something unsafe to unpack ({0}); nothing was          extracted"
+    )]
+    UnsafeArchive(String),
+
+    #[error(
+        "the folder contains {} link(s) (symbolic links or junctions), which Radlock can't          encrypt; remove them first",
+        .0.len()
+    )]
+    FolderHasLinks(Vec<PathBuf>),
+
+    #[error(
         "the folder is still in use (an open file, or a program or terminal whose \
          current folder is inside it); close it and try again"
     )]

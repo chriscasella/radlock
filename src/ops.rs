@@ -1,5 +1,6 @@
 //! High-level encrypt/decrypt of paths, with atomic output.
 
+use crate::archive;
 use crate::error::{Error, Result};
 use crate::header::{read_header, AnyHeader, Header, KdfParams, PayloadKind};
 use crate::keys::{self, Credentials};
@@ -114,12 +115,7 @@ pub fn encrypt_path(
             let mut src = BufReader::new(File::open(input)?);
             io::copy(&mut src, &mut writer)?;
         }
-        PayloadKind::Folder => {
-            let mut tar = tar::Builder::new(&mut writer);
-            tar.follow_symlinks(false);
-            tar.append_dir_all(".", input)?;
-            tar.finish()?;
-        }
+        PayloadKind::Folder => archive::pack_folder(&mut writer, input)?,
     }
     let sink = writer.finish()?;
     drop(sink);
@@ -259,13 +255,13 @@ pub fn decrypt_path(
             let tmp = tempfile::Builder::new()
                 .prefix(".radlock-")
                 .tempdir_in(out_dir)?;
-            {
-                let mut archive = tar::Archive::new(&mut reader);
-                archive.set_preserve_permissions(false);
-                archive.set_overwrite(false);
-                if let Err(e) = archive.unpack(tmp.path()) {
-                    return Err(auth_or_io(reader.auth_failed(), e));
-                }
+            if let Err(e) = archive::unpack_folder(&mut reader, tmp.path()) {
+                // A failed chunk shows up as a read error mid-archive.
+                return Err(if reader.auth_failed() {
+                    Error::Authentication
+                } else {
+                    e
+                });
             }
             reader.finish().map_err(|_| Error::Authentication)?;
             // After the rename, TempDir's cleanup on drop finds nothing and is a no-op.
