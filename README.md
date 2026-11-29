@@ -40,8 +40,10 @@ Argon2id).
 >   streams huge files with low, constant memory use.
 
 <p align="center">
-  <img src="assets/radlock-file-128.png" width="64" alt=".radlock file icon"><br>
-  <sub>What your encrypted files look like in Explorer</sub>
+  <img src="assets/radlock-file-128.png" width="64" alt=".radlock icon for an encrypted file">
+  &nbsp;&nbsp;
+  <img src="assets/radlock-folder-128.png" width="64" alt=".radlock icon for an encrypted folder"><br>
+  <sub>What encrypted files and folders look like in Explorer</sub>
 </p>
 
 ## Contents
@@ -61,7 +63,9 @@ Argon2id).
 - **Encrypt files and whole folders.** A folder becomes one `.radlock` file, which hides
   the file names, sizes, and folder structure, not just the contents.
 - **Explorer integration.** Right-click → *Encrypt with Radlock*. Double-click a
-  `.radlock` file to decrypt it.
+  `.radlock` file to decrypt it. On Windows 11 it's on the main right-click menu.
+- **Several files at once.** Select a bunch of files and folders and encrypt them in
+  one window, each separately or combined into a single `.radlock`.
 - **Unlocked folder sessions.** Decrypt a folder, work on your files, then click
   **Close and Encrypt** to lock it back up with the same password and keyfile. Radlock warns
   you if any files are still open in another program first.
@@ -75,7 +79,10 @@ Argon2id).
 - **Optional "delete original".** The original is removed only after the encrypted
   copy has been written *and* verified to decrypt correctly.
 - **Tamper detection.** If an encrypted file is modified, truncated, or corrupted in any
-  way, decryption fails instead of handing you damaged data.
+  way, decryption fails instead of handing you damaged data (unless it has recovery data
+  and the damage is small enough to repair).
+- **Safe with files from others.** Decrypting never writes outside the destination
+  folder, and links or Windows device names hidden in an archive are refused.
 - **Never leaves half-finished files.** Output is written to a temporary file and only
   put in place once everything succeeds.
 - **Fast and memory-friendly.** Files are streamed in chunks, so a 50 GB file uses
@@ -161,10 +168,12 @@ be fully undone with [`uninstall-menu`](#uninstalling).
 1. Right-click the file or folder → **Encrypt with Radlock**.
 2. Enter a password twice. Click **Show** if you want to see what you're typing. The
    strength bar is a rough guide: longer is better.
-3. Optionally tick **Also require a keyfile** and choose a file (see
-   [Keyfiles](#keyfiles)).
-4. Optionally tick **Delete the original after encrypting**.
-5. Click **Encrypt**.
+3. Optionally:
+   - tick **Also require a keyfile** and choose a file (see [Keyfiles](#keyfiles));
+   - tick **Add recovery data** for files you're archiving on less reliable storage
+     (see [Recovery data](#recovery-data));
+   - tick **Delete the original after encrypting**.
+4. Click **Encrypt**.
 
 You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next to the
 `Photos` folder.
@@ -181,6 +190,12 @@ You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next t
 Double-click the `.radlock` file (or right-click → **Decrypt with Radlock**), enter
 the password, and click **Decrypt**. The original file or folder reappears next to it.
 If the file was encrypted with a keyfile, the window asks for that too.
+
+- If a folder with the same name already exists (for example, the original you didn't
+  delete), Radlock decrypts to `Photos (2)` instead and says so before you start. It
+  never replaces an existing folder.
+- If the file has recovery data and was damaged, Radlock repairs what it can and tells
+  you. Consider encrypting it again onto healthy storage.
 
 <p align="center">
   <img src="assets/screenshot-decrypt.png" width="462" alt="The Radlock Decrypt window">
@@ -256,6 +271,24 @@ the computer crashes halfway, the old password keeps working.
 > Files made with Radlock 0.1 or 0.2 can still be decrypted, but their password can't
 > be changed this way. Decrypt them and encrypt them again first.
 
+### Recovery data
+
+Tick **Add recovery data** when encrypting (or use `--recovery`) and the file gets
+about 6% extra: Reed-Solomon parity data plus a backup copy of its header.
+
+- **What it repairs:** a few bad sectors on a USB stick or an old disc, or a flipped
+  bit in a cloud copy. Up to 4 damaged 64 KB blocks in every 4 MB of data, and a damaged
+  header, are repaired automatically when decrypting.
+- **Repairs are checked:** repaired data goes through exactly the same authentication
+  as undamaged data, so a repair can never give you wrong contents.
+- **When to use it:** for long-term archives and removable media. It isn't a backup: a
+  lost or heavily damaged file still can't be recovered. Keep copies of anything
+  important.
+- **Compatibility:** Radlock 0.3 and earlier can't open files with recovery data.
+- **Close and Encrypt** keeps the setting the file already had.
+
+The technical details are under [Recovery data layout](#recovery-data-layout).
+
 ### Window options
 
 | Option | What it does |
@@ -329,7 +362,10 @@ Run `radlock --help` or `radlock <command> --help` for details.
   the end or rearranging pieces of it, is detected and decryption refuses to continue.
 - **Password guessing**: passwords are processed with Argon2id (64 MiB of memory and
   3 passes per guess), which makes large-scale guessing slow and expensive,
-  especially on GPUs.
+  especially on GPUs. A [keyfile](#keyfiles) adds a second factor.
+- **Small storage damage**, for files saved with [recovery data](#recovery-data).
+- **Booby-trapped archives**: a `.radlock` you received from someone else can't write
+  outside the folder it's decrypted into, or plant links or Windows device files.
 
 ### What it does *not* protect against
 
@@ -375,7 +411,7 @@ the same file (a recovery key, say) without changing the format.
 |--------|------|-------|-------|
 | 0 | 4 | Magic | `RDLK` |
 | 4 | 1 | Format version | `2` |
-| 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32; `2` = the same plus [recovery data](#recovery-data) |
+| 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32; `2` = the same plus [recovery data](#recovery-data-layout) |
 | 6 | 1 | Payload kind | `0` = single file, `1` = tar archive of a folder |
 | 7 | 1 | Reserved | must be `0` |
 | 8 | 4 | Chunk size (plaintext bytes) | u32 |
@@ -437,7 +473,7 @@ CPU):
 
 Defaults when encrypting: 64 MiB memory, 3 iterations, 4 lanes, 64 KiB chunks.
 
-#### Recovery data
+#### Recovery data layout
 
 Files with algorithm ID `2` add Reed-Solomon parity and a copy of the header:
 
@@ -529,23 +565,38 @@ You (or another app) chose a default with *Open with → Always*. Windows lets o
 change that: right-click the file → **Open with** → **Choose another app** →
 *Radlock*, and tick *Always*.
 
-**"Wrong password or file is corrupted"**
-Either the password is wrong or the file has been damaged or modified. Radlock
-can't tell these apart by design (telling them apart would help attackers). Nothing
-is written when this happens.
+**"Wrong password or keyfile, or the file is corrupted"**
+Either the password (or keyfile) is wrong, or the file has been damaged or modified.
+Radlock can't tell these apart by design (telling them apart would help attackers).
+Nothing is written when this happens.
+
+**"This file needs a keyfile" / "This file doesn't use a keyfile"**
+The file was encrypted with a keyfile and you didn't give one, or the other way
+round. Radlock checks this before trying the password, so it's quick.
+
+**"The file is damaged beyond what its recovery data can repair"**
+The file has recovery data, but more of it is damaged than the recovery data can
+rebuild (over 4 blocks in one 4 MB stretch, or both copies of the header). If you have
+another copy of the file, use that.
+
+**"Unsupported algorithm id 2"**
+The file was saved with recovery data by Radlock 0.4 or newer, and you're using an
+older version. [Update Radlock](https://github.com/chriscasella/radlock/releases/latest).
 
 **"Output already exists"**
-There's already a file or folder where Radlock wants to write, often the
-original sitting next to the `.radlock`. Tick **Overwrite output if it exists** (files
-only), move the existing item, or pick a different output with `-o`.
+There's already a file where Radlock wants to write, often the original sitting next
+to the `.radlock`. Tick **Overwrite output if it already exists**, move the existing
+file, or pick a different output with `-o`. In the window, an existing *folder* is
+never replaced: Radlock picks a free name like `Photos (2)` instead. On the command
+line, choose another location with `-o`.
 
 **"Close these files first" / "The folder is still in use"**
 Another program has a file in that folder open, or a terminal's current directory is
 inside it. Close it and try again. Nothing was changed.
 
 **Can I open `.radlock` files on another computer?**
-Yes. Build Radlock there and decrypt. The file contains everything needed except
-your password.
+Yes. Install Radlock there (or just run the downloaded `radlock.exe`) and decrypt.
+The file contains everything needed except your password and keyfile.
 
 **Does it work on macOS or Linux?**
 The command-line tool and the file format are cross-platform, but Radlock is
@@ -567,8 +618,8 @@ radlock uninstall-menu
 
 This removes the right-click entries, the `.radlock` association and icon, and the
 installed programs. If the Windows 11 menu was set up, it also asks for approval to
-remove Radlock's signing certificate. If a `.radlock` file type existed before you installed Radlock,
-it's restored. If Windows can't delete the program you're running the command from,
+remove Radlock's signing certificate. If a `.radlock` file type existed before you
+installed Radlock, it's restored. If Windows can't delete the program you're running the command from,
 it tells you the path to remove by hand.
 
 Your `.radlock` files are **not** touched. Decrypt anything you still need first, or keep a
@@ -578,14 +629,19 @@ copy of Radlock around to do so later.
 
 ```powershell
 cargo test --release                          # full test suite
-cargo test --release -- --ignored             # + 100 MB large-file test
+cargo test --release -- --ignored             # + slow tests (100 MB, 1 GB timings)
 cargo clippy --all-targets                    # lints
 cargo build --release --no-default-features   # CLI only, without the GUI
 ```
 
-The test suite covers round-trips of many sizes, wrong passwords, tampering with every
-part of the file, truncation, reordering, appended data, folder sessions, files in use,
-and the delete-original flow.
+The test suite covers:
+- round trips of many sizes, wrong passwords and keyfiles;
+- tampering with every part of the file, truncation, reordering and appended data;
+- password changes, including crash recovery;
+- recovery data repairing damage, and refusing damage that's too large;
+- hostile archives;
+- folder sessions, files in use, delete-original and combined multi-item archives;
+- decrypting real version 1 files from `tests/fixtures`.
 
 ```
 src/
@@ -596,14 +652,17 @@ src/
 ├── kdf.rs        Argon2id key derivation
 ├── keys.rs       credentials, keyfiles, key slots (envelope encryption)
 ├── stream.rs     chunked streaming encryption (STREAM)
+├── recovery.rs   recovery data: Reed-Solomon parity, repairing reader
+├── archive.rs    folder packing and hardened unpacking (tar)
 ├── ops.rs        encrypt / decrypt / change password / relock / delete-original
 ├── shell.rs      Windows Explorer integration
 ├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types
-└── bin/gui.rs    password window (egui)
-shell-ext/        radlock_shell.dll: the IExplorerCommand menu handler
+├── bin/gui.rs    password window (egui)
+└── bin/gui/batch.rs  window for several items at once
+shell-ext/        radlock_shell.dll: Windows 11 menu commands and the .radlock icon handler
 assets/           icons and the script that generates them
-tests/            integration tests
+tests/            integration tests (tests/fixtures: version 1 sample files)
 ```
 
 The on-disk format is described under [File format](#file-format).
@@ -613,11 +672,12 @@ Pillow); re-run it after editing, then rebuild.
 ### Making a release
 
 Releases are built by [GitHub Actions](.github/workflows/release.yml). Bump `version`
-in `Cargo.toml`, commit, then push a matching tag:
+in `Cargo.toml` (and `shell-ext/Cargo.toml`, so the DLL's version matches), commit,
+then push a matching tag:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag -a vX.Y.Z -m "Radlock X.Y.Z"
+git push origin vX.Y.Z
 ```
 
 The workflow runs the tests, builds on Windows, and publishes a release with the zip
