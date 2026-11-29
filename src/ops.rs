@@ -1,16 +1,18 @@
 //! High-level encrypt/decrypt of paths, with atomic output.
 
 use crate::error::{Error, Result};
-use crate::header::{Header, KdfParams, PayloadKind};
-use crate::kdf::derive_key;
+use crate::header::{read_header, AnyHeader, Header, KdfParams, PayloadKind};
+use crate::keys::{self, Credentials};
 use crate::stream::{DecryptReader, EncryptWriter};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "radlock";
 pub const DEFAULT_CHUNK_SIZE: u32 = 64 * 1024;
+/// Suffix of the header backup kept while a password change is being written.
+const REKEY_SUFFIX: &str = "-rekey";
 
 #[derive(Debug, Clone)]
 pub struct EncryptOptions {
@@ -61,7 +63,7 @@ fn parent_dir(p: &Path) -> &Path {
 pub fn encrypt_path(
     input: &Path,
     output: Option<&Path>,
-    password: &[u8],
+    creds: &Credentials,
     opts: &EncryptOptions,
 ) -> Result<PathBuf> {
     let meta = fs::metadata(input)?;
@@ -89,24 +91,23 @@ pub fn encrypt_path(
         }
     }
 
-    let header = Header::new(kind, opts.kdf, opts.chunk_size)?;
-    let header_bytes = header.to_bytes();
-    let key = derive_key(password, &header)?;
+    // Envelope encryption: a random data key encrypts the body; the slot wraps it.
+    let mut header = Header::new(kind, opts.chunk_size)?;
+    let fixed = header.fixed_bytes();
+    let data_key = keys::new_data_key()?;
+    header
+        .slots
+        .push(keys::new_slot(creds, opts.kdf, &fixed, &data_key)?);
 
     let tmp = tempfile::Builder::new()
         .prefix(".radlock-")
         .suffix(".tmp")
         .tempfile_in(out_dir)?;
     let mut sink = BufWriter::new(tmp.as_file());
-    sink.write_all(&header_bytes)?;
-    let mut writer = EncryptWriter::new(
-        sink,
-        &key,
-        &header.nonce_prefix,
-        header_bytes,
-        header.chunk_size,
-    );
-    drop(key);
+    sink.write_all(&header.to_bytes())?;
+    let mut writer =
+        EncryptWriter::new(sink, &data_key, &header.nonce_prefix, &fixed, header.chunk_size);
+    drop(data_key);
 
     match kind {
         PayloadKind::File => {
@@ -136,37 +137,92 @@ pub fn encrypt_path(
     Ok(output)
 }
 
+/// Opens an encrypted file positioned at its body, finishing any interrupted
+/// password change first.
+fn open_encrypted(input: &Path) -> Result<(AnyHeader, BufReader<File>)> {
+    recover_interrupted_rekey(input)?;
+    let mut src = BufReader::new(File::open(input)?);
+    let header = read_header(&mut src)?;
+    Ok((header, src))
+}
+
+/// Unlocks the body: runs the KDF and returns a verifying reader.
+fn body_reader<R: Read>(
+    header: &AnyHeader,
+    src: R,
+    creds: &Credentials,
+) -> Result<DecryptReader<R>> {
+    let reader = match header {
+        AnyHeader::V1(h, raw) => {
+            let key = creds.v1_key(&h.kdf, &h.salt)?;
+            DecryptReader::new(src, &key, &h.nonce_prefix, raw, h.chunk_size)?
+        }
+        AnyHeader::V2(h) => {
+            let (_, data_key) = keys::unlock(creds, h)?;
+            DecryptReader::new(src, &data_key, &h.nonce_prefix, &h.fixed_bytes(), h.chunk_size)?
+        }
+    };
+    Ok(reader)
+}
+
+/// What an encrypted file holds and needs, read from its header alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfo {
+    pub kind: PayloadKind,
+    pub needs_keyfile: bool,
+}
+
+/// Reads `input`'s header (no password needed).
+pub fn inspect(input: &Path) -> Result<FileInfo> {
+    let (header, _) = open_encrypted(input)?;
+    Ok(FileInfo {
+        kind: header.kind(),
+        needs_keyfile: header.needs_keyfile(),
+    })
+}
+
+/// True if decrypting `input` needs a keyfile (reads only the header).
+pub fn needs_keyfile(input: &Path) -> Result<bool> {
+    Ok(inspect(input)?.needs_keyfile)
+}
+
+/// `path` if nothing exists there, otherwise the first free `name (2)`, `name (3)`, ...
+/// alongside it (the extension, if any, is kept after the number).
+pub fn free_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    (2u32..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){}", ext.as_deref().unwrap_or(""))))
+        .find(|p| !p.exists())
+        .expect("some numbered name is free")
+}
+
 /// Decrypts a `.radlock` file to a file or folder (depending on what was encrypted).
 /// Nothing is written to `output` unless the entire input authenticates.
 pub fn decrypt_path(
     input: &Path,
     output: Option<&Path>,
-    password: &[u8],
+    creds: &Credentials,
     force: bool,
 ) -> Result<PathBuf> {
     let output = match output {
         Some(o) => o.to_path_buf(),
         None => default_decrypt_output(input)?,
     };
-    let mut src = BufReader::new(File::open(input)?);
-    let (header, header_bytes) = Header::read_from(&mut src)?;
+    let (header, src) = open_encrypted(input)?;
+    let kind = header.kind();
 
     if output.exists() {
         // Never delete an existing folder to make room; that's too destructive.
-        if !force || header.kind == PayloadKind::Folder || output.is_dir() {
+        if !force || kind == PayloadKind::Folder || output.is_dir() {
             return Err(Error::OutputExists(output));
         }
     }
 
-    let key = derive_key(password, &header)?;
-    let mut reader = DecryptReader::new(
-        src,
-        &key,
-        &header.nonce_prefix,
-        header_bytes,
-        header.chunk_size,
-    )?;
-    drop(key);
+    let mut reader = body_reader(&header, src, creds)?;
     let out_dir = parent_dir(&output);
 
     let auth_or_io = |reader_failed: bool, e: io::Error| {
@@ -177,7 +233,7 @@ pub fn decrypt_path(
         }
     };
 
-    match header.kind {
+    match kind {
         PayloadKind::File => {
             let tmp = tempfile::Builder::new()
                 .prefix(".radlock-")
@@ -219,21 +275,108 @@ pub fn decrypt_path(
     Ok(output)
 }
 
-/// Checks that `input` decrypts and authenticates completely with `password`,
+/// Checks that `input` decrypts and authenticates completely with `creds`,
 /// without writing anything.
-pub fn verify_path(input: &Path, password: &[u8]) -> Result<()> {
-    let mut src = BufReader::new(File::open(input)?);
-    let (header, header_bytes) = Header::read_from(&mut src)?;
-    let key = derive_key(password, &header)?;
-    let reader = DecryptReader::new(
-        src,
-        &key,
-        &header.nonce_prefix,
-        header_bytes,
-        header.chunk_size,
-    )?;
-    drop(key);
-    reader.finish().map_err(|_| Error::Authentication)
+pub fn verify_path(input: &Path, creds: &Credentials) -> Result<()> {
+    let (header, src) = open_encrypted(input)?;
+    body_reader(&header, src, creds)?
+        .finish()
+        .map_err(|_| Error::Authentication)
+}
+
+// ---------------------------------------------------------------------------
+// Changing the password / keyfile
+// ---------------------------------------------------------------------------
+
+fn rekey_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(REKEY_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Replaces the password and/or keyfile of a v2 file without touching its body:
+/// only the key slot that `old` opens is rewritten, so this takes about as long as
+/// two key derivations whatever the file size.
+///
+/// Crash safety: the old header is first saved to `<file>-rekey` and synced, then the
+/// new header is written in place, synced and checked with `new`, and only then is the
+/// backup deleted. If interrupted, the next open restores the backup, so at worst the
+/// old password still works; the file is never left unopenable.
+pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> Result<()> {
+    let (header, _) = open_encrypted(path)?;
+    let mut header = match header {
+        AnyHeader::V2(h) => h,
+        AnyHeader::V1(..) => {
+            return Err(Error::Usage(
+                "this file uses the old (v1) format, which can't change its password; \
+                 decrypt it and encrypt it again first"
+                    .into(),
+            ))
+        }
+    };
+    let old_bytes = header.to_bytes();
+    let (index, data_key) = keys::unlock(old, &header)?;
+    let kdf = header.slots[index].kdf;
+    header.slots[index] = keys::new_slot(new, kdf, &header.fixed_bytes(), &data_key)?;
+    let new_bytes = header.to_bytes();
+    debug_assert_eq!(old_bytes.len(), new_bytes.len());
+
+    let backup = rekey_backup_path(path);
+    {
+        let mut b = File::create(&backup)?;
+        b.write_all(&old_bytes)?;
+        b.sync_all()?;
+    }
+    let written = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).open(path)?;
+        f.write_all(&new_bytes)?;
+        f.sync_all()?;
+        drop(f);
+        // Read back exactly what is on disk now and make sure `new` opens it.
+        let mut src = BufReader::new(File::open(path)?);
+        match read_header(&mut src)? {
+            AnyHeader::V2(h) => keys::unlock(new, &h).map(|_| ()),
+            AnyHeader::V1(..) => Err(Error::InvalidHeader("header changed version")),
+        }
+    })();
+    if let Err(e) = written {
+        // Put the old header back; keep the backup if even that fails.
+        restore_header(path, &old_bytes)?;
+        let _ = fs::remove_file(&backup);
+        return Err(e);
+    }
+    fs::remove_file(&backup)?;
+    Ok(())
+}
+
+fn restore_header(path: &Path, header_bytes: &[u8]) -> Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).open(path)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(header_bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// If a password change on `path` was interrupted, puts the saved header back.
+/// A backup that doesn't belong to this file (different fixed part) is left alone.
+fn recover_interrupted_rekey(path: &Path) -> Result<()> {
+    let backup = rekey_backup_path(path);
+    let Ok(saved) = fs::read(&backup) else {
+        return Ok(());
+    };
+    let belongs = match read_header(&mut saved.as_slice()) {
+        Ok(AnyHeader::V2(old)) if old.encoded_len() == saved.len() => {
+            let mut current = vec![0u8; crate::header::FIXED_LEN];
+            File::open(path)?.read_exact(&mut current)?;
+            current == old.fixed_bytes()
+        }
+        _ => false,
+    };
+    if belongs {
+        restore_header(path, &saved)?;
+        fs::remove_file(&backup)?;
+    }
+    Ok(())
 }
 
 /// ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33): another process has it open.
@@ -315,14 +458,14 @@ fn remove_file_forced(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Encrypts `input` (file or folder), verifies the result decrypts with `password`,
+/// Encrypts `input` (file or folder), verifies the result decrypts with `creds`,
 /// and only then deletes the original. This is a normal delete, not a secure wipe,
 /// and it bypasses the Recycle Bin. Refuses up front if anything is open elsewhere,
 /// so the encrypted copy can't miss changes still being written.
 pub fn encrypt_and_delete(
     input: &Path,
     output: Option<&Path>,
-    password: &[u8],
+    creds: &Credentials,
     opts: &EncryptOptions,
 ) -> Result<PathBuf> {
     let output = match output {
@@ -333,7 +476,7 @@ pub fn encrypt_and_delete(
         return Err(Error::OutputExists(output));
     }
     if fs::symlink_metadata(input)?.is_dir() {
-        relock_folder(input, &output, password, opts)?;
+        relock_folder(input, &output, creds, opts)?;
         return Ok(output);
     }
 
@@ -349,8 +492,8 @@ pub fn encrypt_and_delete(
             force: false,
             ..opts.clone()
         };
-        encrypt_path(input, Some(&tmp_enc), password, &o)?;
-        verify_path(&tmp_enc, password)?;
+        encrypt_path(input, Some(&tmp_enc), creds, &o)?;
+        verify_path(&tmp_enc, creds)?;
         fs::rename(&tmp_enc, &output)?;
         Ok(())
     })();
@@ -423,7 +566,7 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
 pub fn relock_folder(
     folder: &Path,
     enc_path: &Path,
-    password: &[u8],
+    creds: &Credentials,
     opts: &EncryptOptions,
 ) -> Result<()> {
     if !folder.is_dir() {
@@ -465,8 +608,8 @@ pub fn relock_folder(
             force: false,
             ..opts.clone()
         };
-        encrypt_path(&staging, Some(&tmp_enc), password, &opts)?;
-        verify_path(&tmp_enc, password)?;
+        encrypt_path(&staging, Some(&tmp_enc), creds, &opts)?;
+        verify_path(&tmp_enc, creds)?;
         fs::rename(&tmp_enc, enc_path)?;
         Ok(())
     })();

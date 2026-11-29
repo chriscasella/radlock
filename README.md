@@ -63,8 +63,12 @@ Argon2id).
 - **Explorer integration.** Right-click → *Encrypt with Radlock*. Double-click a
   `.radlock` file to decrypt it.
 - **Unlocked folder sessions.** Decrypt a folder, work on your files, then click
-  **Close and Encrypt** to lock it back up with the same password. Radlock warns
+  **Close and Encrypt** to lock it back up with the same password and keyfile. Radlock warns
   you if any files are still open in another program first.
+- **Optional keyfile.** Pair the password with any file (a photo, a document, a file
+  on a USB stick) so that both are needed to decrypt: two-factor file encryption.
+- **Instant password changes.** Changing a password (or adding or removing a keyfile)
+  rewrites only the file's small header, so it takes a moment even for a 20 GB file.
 - **Optional "delete original".** The original is removed only after the encrypted
   copy has been written *and* verified to decrypt correctly.
 - **Tamper detection.** If an encrypted file is modified, truncated, or corrupted in any
@@ -154,8 +158,10 @@ be fully undone with [`uninstall-menu`](#uninstalling).
 1. Right-click the file or folder → **Encrypt with Radlock**.
 2. Enter a password twice. Click **Show** if you want to see what you're typing. The
    strength bar is a rough guide: longer is better.
-3. Optionally tick **Delete the original after encrypting**.
-4. Click **Encrypt**.
+3. Optionally tick **Also require a keyfile** and choose a file (see
+   [Keyfiles](#keyfiles)).
+4. Optionally tick **Delete the original after encrypting**.
+5. Click **Encrypt**.
 
 You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next to the
 `Photos` folder.
@@ -171,6 +177,7 @@ You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next t
 
 Double-click the `.radlock` file (or right-click → **Decrypt with Radlock**), enter
 the password, and click **Decrypt**. The original file or folder reappears next to it.
+If the file was encrypted with a keyfile, the window asks for that too.
 
 <p align="center">
   <img src="assets/screenshot-decrypt.png" width="462" alt="The Radlock Decrypt window">
@@ -188,7 +195,8 @@ Edit, add, or delete files as you like. When you're done, click **Close and Encr
 
 - If any file is still open in another program (say, a document in Word), the window
   flashes an error listing those files. Close them and click again.
-- Otherwise your changes are encrypted back into `Photos.radlock` with the same password,
+- Otherwise your changes are encrypted back into `Photos.radlock` with the same password
+  (and keyfile),
   the new file is verified, and the decrypted folder is deleted.
 
 If you close the window while the folder is unlocked, Radlock asks whether to
@@ -199,6 +207,32 @@ files exposed.
 > keep files open, so Radlock can't tell if you have unsaved changes in them.
 > Only what's saved to disk gets encrypted.
 
+### Keyfiles
+
+A keyfile is any file you choose: a photo, a document, a random file on a USB stick.
+When you tick **Also require a keyfile**, decrypting needs **both** the password and
+that exact file. Someone who learns your password still can't open the file without the
+keyfile, and the reverse is also true.
+
+- Radlock reads the keyfile's contents. Its name and location don't matter, so you can
+  move or rename it.
+- **It must stay byte-for-byte identical.** If the keyfile is lost, edited, or
+  re-saved (some photo apps rewrite files), the encrypted file can't be opened. Keep a
+  backup copy of the keyfile somewhere safe.
+- Choose it with **Browse…**, or drag it onto the window.
+
+### Changing a password
+
+Open a `.radlock` file and click **Change this file's password…**. Enter the current
+password (and keyfile, if it has one), then the new password. You can also add a
+keyfile, swap it for a different one, or stop using one.
+
+Only the file's header is rewritten, so this is instant whatever the file's size. If
+the computer crashes halfway, the old password keeps working.
+
+> Files made with Radlock 0.1 or 0.2 can still be decrypted, but their password can't
+> be changed this way. Decrypt them and encrypt them again first.
+
 ### Window options
 
 | Option | What it does |
@@ -206,6 +240,8 @@ files exposed.
 | Show / Hide | Reveals or hides what you've typed |
 | Overwrite output if it already exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
 | Delete the original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
+| Also require a keyfile | Decrypting will need this exact file as well as the password. See [Keyfiles](#keyfiles). |
+| Change this file's password… | (Decrypt window) Change the password or keyfile without re-encrypting. |
 
 Keyboard: **Enter** moves to the next field or submits; **Esc** cancels.
 
@@ -216,8 +252,9 @@ prompt (it never accepts the password as an argument, which would leak it into y
 shell history).
 
 ```text
-radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original]
-radlock decrypt <file.radlock>       [-o <output>] [--force]
+radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original] [--keyfile <file>]
+radlock decrypt <file.radlock>       [-o <output>] [--force] [--keyfile <file>]
+radlock change-password <file.radlock> [--keyfile <current>] [--new-keyfile <file> | --remove-keyfile]
 radlock install-menu             # Windows: add Explorer integration
 radlock uninstall-menu           # Windows: remove it
 ```
@@ -233,6 +270,13 @@ radlock encrypt .\Journal --delete-original
 
 # Decrypt to a specific location
 radlock decrypt Journal.radlock -o D:\Restore\Journal
+
+# Require a keyfile on a USB stick as well as the password
+radlock encrypt taxes-2025.pdf --keyfile E:\keys\photo.jpg
+radlock decrypt taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
+
+# Change the password (the keyfile, if any, is kept unless you say otherwise)
+radlock change-password taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
 ```
 
 | Flag | Meaning |
@@ -240,6 +284,8 @@ radlock decrypt Journal.radlock -o D:\Restore\Journal
 | `-o`, `--output` | Where to write. Default: add `.radlock` when encrypting, remove it when decrypting. |
 | `-f`, `--force` | Overwrite an existing output file. |
 | `--delete-original` | Delete the original after the encrypted copy is written and verified. |
+| `--keyfile` | Also require this file (encrypt), or supply it (decrypt / change-password). |
+| `--new-keyfile`, `--remove-keyfile` | `change-password` only: switch to a different keyfile, or stop using one. |
 
 Run `radlock --help` or `radlock <command> --help` for details.
 
@@ -278,40 +324,82 @@ Run `radlock --help` or `radlock <command> --help` for details.
 |---|---|
 | Encryption | XChaCha20-Poly1305 (authenticated encryption) |
 | Streaming | STREAM construction, 64 KiB chunks. Each chunk is individually authenticated, and its position and a "last chunk" flag are bound into the nonce, so reordering, dropping, or truncating chunks is detected. |
-| Key derivation | Argon2id, 64 MiB memory, 3 iterations, 4 lanes, random 16-byte salt per file |
-| Header | Authenticated as associated data on every chunk. Parameters are range-checked before use, so a malicious file can't make the app allocate huge amounts of memory. |
+| Keys | Envelope encryption: a random 256-bit data key encrypts the contents; the password-derived key only wraps (encrypts) that data key in the header |
+| Key derivation | Argon2id, 64 MiB memory, 3 iterations, 4 lanes, random 16-byte salt |
+| Keyfile | Hashed with BLAKE3 and fed to Argon2id as its secret input, so the password and keyfile are both required and neither can be attacked alone |
+| Header | Every byte is authenticated: the fixed part by every chunk, each key slot by its own wrapping. Parameters are range-checked before use, so a malicious file can't make the app allocate huge amounts of memory. |
 | Randomness | Operating system CSPRNG |
 | Folders | Packed into a tar archive, then encrypted as one stream |
 | Secrets in memory | Password and key are wiped from memory when no longer needed (best effort) |
 
 ### File format
 
-A `.radlock` file is a 59-byte header followed by encrypted chunks. Version 1:
+A `.radlock` file is a header followed by encrypted chunks. This describes format
+**version 2**, written by Radlock 0.3 and later. Version 1 files (Radlock 0.1–0.2) can
+still be decrypted; see [Version 1](#version-1-read-only) below.
 
-**Header** (all integers little-endian)
+**Envelope encryption.** The contents are encrypted with a random 32-byte *data key*.
+The header holds one or more *key slots*, each storing that data key encrypted
+("wrapped") under a key derived from a password (and optional keyfile). Changing a
+password rewrites one slot and nothing else. More slots can hold extra ways to unlock
+the same file (a recovery key, say) without changing the format.
+
+**Header** (all integers little-endian):
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
 | 0 | 4 | Magic | `RDLK` |
-| 4 | 1 | Format version | `1` |
+| 4 | 1 | Format version | `2` |
 | 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32 |
 | 6 | 1 | Payload kind | `0` = single file, `1` = tar archive of a folder |
 | 7 | 1 | Reserved | must be `0` |
-| 8 | 4 | Argon2 memory cost (KiB) | u32 |
-| 12 | 4 | Argon2 iterations | u32 |
-| 16 | 4 | Argon2 parallelism | u32 |
-| 20 | 4 | Chunk size (plaintext bytes) | u32 |
-| 24 | 16 | Salt | random |
-| 40 | 19 | Nonce prefix | random; STREAM appends a 4-byte counter and a 1-byte "last" flag |
+| 8 | 4 | Chunk size (plaintext bytes) | u32 |
+| 12 | 19 | Nonce prefix | random; STREAM appends a 4-byte counter and a 1-byte "last" flag |
+| 31 | 1 | Key slot count | 1–8 |
+| 32 | 104 × count | Key slots | see below |
+
+Bytes 0–30 are the **fixed part**. A file with one slot has a 136-byte header.
+
+**Key slot** (104 bytes):
+
+| Offset | Size | Field | Notes |
+|--------|------|-------|-------|
+| 0 | 1 | Slot type | `1` = password, `2` = password + keyfile |
+| 1 | 3 | Reserved | must be `0` |
+| 4 | 4 | Argon2 memory cost (KiB) | u32 |
+| 8 | 4 | Argon2 iterations | u32 |
+| 12 | 4 | Argon2 parallelism | u32 |
+| 16 | 16 | Salt | random |
+| 32 | 24 | Wrap nonce | random |
+| 56 | 48 | Wrapped data key | 32-byte key + 16-byte Poly1305 tag |
+
+**Unlocking a slot.**
+
+```text
+keyfile hash = BLAKE3 derive_key("radlock 2026 keyfile v1", keyfile contents)
+KEK          = Argon2id(password, salt, secret = keyfile hash)   // secret only for type 2
+data key     = XChaCha20-Poly1305-open(KEK, wrap nonce, wrapped data key,
+                                       associated data = fixed part || slot bytes 0–55)
+```
+
+**What's authenticated.** Every body chunk uses the 31-byte fixed part as associated
+data, so changing anything in it breaks every chunk. Each slot's wrapping covers the
+fixed part and the slot's own bytes, so editing a slot (or copying one in from another
+file) fails to unwrap. The slot count isn't covered by either, but changing it only
+makes the header unreadable or shifts where the body starts, which breaks
+authentication.
 
 **Body.** A sequence of ciphertext chunks, each `chunk_size + 16` bytes (16 = Poly1305
 tag), except the final chunk, which holds `0..=chunk_size` plaintext bytes + 16. The
 final chunk is always present, even for an empty input, and is sealed with the STREAM
-"last" flag. Nonces are derived, never stored. Every chunk uses the full 59-byte header
-as associated data.
+"last" flag. Nonces are derived, never stored.
 
-**Limits checked before running Argon2 on decrypt** (so a crafted file can't exhaust
-memory or CPU):
+**Changing a password** rewrites only the matching slot, which is the same size, so
+the header is overwritten in place. The old header is first saved to
+`<file>.radlock-rekey`. If the change is interrupted, the next open restores it.
+
+**Limits checked before running Argon2** (so a crafted file can't exhaust memory or
+CPU):
 
 | Parameter | Allowed range |
 |-----------|---------------|
@@ -319,8 +407,30 @@ memory or CPU):
 | Iterations | 1 – 64 |
 | Parallelism | 1 – 64 |
 | Chunk size | 1 KiB – 16 MiB |
+| Key slots | 1 – 8 |
 
 Defaults when encrypting: 64 MiB memory, 3 iterations, 4 lanes, 64 KiB chunks.
+
+#### Version 1 (read-only)
+
+Radlock 0.1–0.2 wrote a 59-byte header and derived the body key straight from the
+password, with no key slots. Version 1 files are decrypted as before but never
+written. Their password can't be changed in place; decrypt and re-encrypt instead.
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 4 | Magic `RDLK` |
+| 4 | 1 | Format version `1` |
+| 5 | 1 | Algorithm ID `1` |
+| 6 | 1 | Payload kind |
+| 7 | 1 | Reserved `0` |
+| 8 | 12 | Argon2 memory / iterations / parallelism (u32 each) |
+| 20 | 4 | Chunk size |
+| 24 | 16 | Salt |
+| 40 | 19 | Nonce prefix |
+
+Body key = Argon2id(password, salt). Every chunk uses the full 59-byte header as
+associated data.
 
 **Versioning.** Any incompatible change bumps the format version byte, and a new cipher
 gets a new algorithm ID. Decryptors reject unknown versions and IDs with a clear error.
@@ -425,8 +535,9 @@ src/
 ├── lib.rs        library root
 ├── header.rs     file header encode / decode / validation
 ├── kdf.rs        Argon2id key derivation
+├── keys.rs       credentials, keyfiles, key slots (envelope encryption)
 ├── stream.rs     chunked streaming encryption (STREAM)
-├── ops.rs        encrypt / decrypt / relock / delete-original
+├── ops.rs        encrypt / decrypt / change password / relock / delete-original
 ├── shell.rs      Windows Explorer integration
 ├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types

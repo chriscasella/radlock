@@ -3,10 +3,10 @@
 //! Each chunk's nonce is `prefix(19) || counter(u32 BE) || last_flag(u8)`, built by
 //! `aead::stream::*BE32`. Because the index and the "last" flag are part of every
 //! nonce, reordering, dropping, truncating or appending chunks all fail authentication.
-//! The full header is used as associated data for every chunk.
+//! The header's fixed part (v2) or the whole header (v1) is the associated data for
+//! every chunk.
 
-use crate::header::{HEADER_LEN, NONCE_PREFIX_LEN};
-use crate::kdf::KEY_LEN;
+use crate::header::{KEY_LEN, NONCE_PREFIX_LEN};
 use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::aead::KeyInit;
 use chacha20poly1305::XChaCha20Poly1305;
@@ -24,7 +24,7 @@ fn auth_error() -> io::Error {
 pub struct EncryptWriter<W: Write> {
     inner: W,
     enc: Option<EncryptorBE32<XChaCha20Poly1305>>,
-    aad: [u8; HEADER_LEN],
+    aad: Vec<u8>,
     buf: Vec<u8>,
     chunk: usize,
 }
@@ -34,7 +34,7 @@ impl<W: Write> EncryptWriter<W> {
         inner: W,
         key: &[u8; KEY_LEN],
         nonce_prefix: &[u8; NONCE_PREFIX_LEN],
-        header_bytes: [u8; HEADER_LEN],
+        aad: &[u8],
         chunk_size: u32,
     ) -> Self {
         let aead = XChaCha20Poly1305::new(key.into());
@@ -42,7 +42,7 @@ impl<W: Write> EncryptWriter<W> {
         Self {
             inner,
             enc: Some(EncryptorBE32::from_aead(aead, nonce_prefix.into())),
-            aad: header_bytes,
+            aad: aad.to_vec(),
             buf: Vec::with_capacity(chunk + TAG_LEN),
             chunk,
         }
@@ -97,7 +97,7 @@ impl<W: Write> Write for EncryptWriter<W> {
 pub struct DecryptReader<R: Read> {
     inner: R,
     dec: Option<DecryptorBE32<XChaCha20Poly1305>>,
-    aad: [u8; HEADER_LEN],
+    aad: Vec<u8>,
     ct_chunk: usize,
     /// Ciphertext read ahead of the chunk currently being decrypted.
     next: Vec<u8>,
@@ -128,7 +128,7 @@ impl<R: Read> DecryptReader<R> {
         mut inner: R,
         key: &[u8; KEY_LEN],
         nonce_prefix: &[u8; NONCE_PREFIX_LEN],
-        header_bytes: [u8; HEADER_LEN],
+        aad: &[u8],
         chunk_size: u32,
     ) -> io::Result<Self> {
         let aead = XChaCha20Poly1305::new(key.into());
@@ -138,7 +138,7 @@ impl<R: Read> DecryptReader<R> {
         Ok(Self {
             inner,
             dec: Some(DecryptorBE32::from_aead(aead, nonce_prefix.into())),
-            aad: header_bytes,
+            aad: aad.to_vec(),
             ct_chunk,
             next,
             out: Vec::with_capacity(ct_chunk),

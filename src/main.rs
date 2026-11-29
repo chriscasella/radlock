@@ -3,8 +3,10 @@ mod cli;
 use clap::Parser;
 use cli::{Cli, Command};
 use radlock::{
-    decrypt_path, encrypt_and_delete, encrypt_path, EncryptOptions, Error, Result,
+    change_credentials, decrypt_path, encrypt_and_delete, encrypt_path, keyfile_hash,
+    Credentials, EncryptOptions, Error, Result,
 };
+use std::path::Path;
 use std::process::ExitCode;
 use zeroize::Zeroizing;
 
@@ -15,11 +17,15 @@ fn prompt(msg: &str) -> Result<Zeroizing<String>> {
 }
 
 fn new_password() -> Result<Zeroizing<String>> {
-    let pw = prompt("Password: ")?;
+    new_password_as("Password: ", "Confirm password: ")
+}
+
+fn new_password_as(first: &str, again: &str) -> Result<Zeroizing<String>> {
+    let pw = prompt(first)?;
     if pw.is_empty() {
         return Err(Error::Usage("password must not be empty".into()));
     }
-    let confirm = prompt("Confirm password: ")?;
+    let confirm = prompt(again)?;
     if *pw != *confirm {
         return Err(Error::Usage("passwords do not match".into()));
     }
@@ -31,6 +37,14 @@ fn new_password() -> Result<Zeroizing<String>> {
     Ok(pw)
 }
 
+/// Password plus the keyfile at `keyfile`, if one was given.
+fn credentials(pw: &str, keyfile: Option<&Path>) -> Result<Credentials> {
+    match keyfile {
+        Some(k) => Credentials::with_keyfile(pw.as_bytes(), k),
+        None => Ok(Credentials::password(pw.as_bytes())),
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Encrypt {
@@ -38,18 +52,25 @@ fn run(cli: Cli) -> Result<()> {
             output,
             force,
             delete_original,
+            keyfile,
         } => {
+            // Hash the keyfile before prompting, so a bad path fails fast.
+            let keyfile = keyfile.as_deref().map(keyfile_hash).transpose()?;
             let pw = new_password()?;
+            let mut creds = Credentials::password(pw.as_bytes());
+            if let Some(k) = keyfile {
+                creds = creds.keyfile_hash(k);
+            }
             let opts = EncryptOptions {
                 force,
                 ..Default::default()
             };
             eprintln!("Encrypting...");
             if delete_original {
-                let out = encrypt_and_delete(&input, output.as_deref(), pw.as_bytes(), &opts)?;
+                let out = encrypt_and_delete(&input, output.as_deref(), &creds, &opts)?;
                 eprintln!("Wrote {} and deleted {}", out.display(), input.display());
             } else {
-                let out = encrypt_path(&input, output.as_deref(), pw.as_bytes(), &opts)?;
+                let out = encrypt_path(&input, output.as_deref(), &creds, &opts)?;
                 eprintln!("Wrote {}", out.display());
             }
         }
@@ -57,11 +78,49 @@ fn run(cli: Cli) -> Result<()> {
             input,
             output,
             force,
+            keyfile,
         } => {
+            if keyfile.is_none() && radlock::needs_keyfile(&input)? {
+                return Err(Error::KeyfileRequired);
+            }
             let pw = prompt("Password: ")?;
+            let creds = credentials(&pw, keyfile.as_deref())?;
             eprintln!("Decrypting...");
-            let out = decrypt_path(&input, output.as_deref(), pw.as_bytes(), force)?;
+            let out = decrypt_path(&input, output.as_deref(), &creds, force)?;
             eprintln!("Wrote {}", out.display());
+        }
+        Command::ChangePassword {
+            input,
+            keyfile,
+            new_keyfile,
+            remove_keyfile,
+        } => {
+            if keyfile.is_none() && radlock::needs_keyfile(&input)? {
+                return Err(Error::KeyfileRequired);
+            }
+            let old_keyfile = keyfile.as_deref().map(keyfile_hash).transpose()?;
+            let new_keyfile = match (&new_keyfile, remove_keyfile) {
+                (Some(p), _) => Some(keyfile_hash(p)?),
+                (None, true) => None,
+                // Keep the current keyfile (if any) by default.
+                (None, false) => old_keyfile.clone(),
+            };
+            let old_pw = prompt("Current password: ")?;
+            let mut old = Credentials::password(old_pw.as_bytes());
+            if let Some(k) = old_keyfile {
+                old = old.keyfile_hash(k);
+            }
+            let new_pw = new_password_as("New password: ", "Confirm new password: ")?;
+            let mut new = Credentials::password(new_pw.as_bytes());
+            if let Some(k) = new_keyfile {
+                new = new.keyfile_hash(k);
+            }
+            eprintln!("Changing password...");
+            change_credentials(&input, &old, &new)?;
+            eprintln!(
+                "Password changed{}.",
+                if new.has_keyfile() { " (keyfile required)" } else { "" }
+            );
         }
         #[cfg(windows)]
         Command::InstallMenu => {

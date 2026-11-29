@@ -1,10 +1,16 @@
-use radlock::header::HEADER_LEN;
+use radlock::header::header_len;
 use radlock::stream::TAG_LEN;
-use radlock::{decrypt_path, encrypt_path, EncryptOptions, Error, KdfParams};
+use radlock::{decrypt_path, encrypt_path, Credentials, EncryptOptions, Error, KdfParams};
 use std::fs;
 use std::path::Path;
 
-const PW: &[u8] = b"correct horse battery staple";
+const PASSWORD: &[u8] = b"correct horse battery staple";
+/// A v2 header with its single key slot.
+const HEADER_LEN: usize = header_len(1);
+
+fn pw() -> Credentials {
+    Credentials::password(PASSWORD)
+}
 const CHUNK: u32 = 1024;
 
 /// Cheap Argon2 settings and small chunks so tests are fast and multi-chunk.
@@ -30,10 +36,10 @@ fn roundtrip(len: usize) {
     let original = data(len);
     fs::write(&plain, &original).unwrap();
 
-    let enc = encrypt_path(&plain, None, PW, &opts()).unwrap();
+    let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
     assert_eq!(enc, dir.path().join("a.bin.radlock"));
     let out = dir.path().join("out.bin");
-    decrypt_path(&enc, Some(&out), PW, false).unwrap();
+    decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
     assert_eq!(fs::read(&out).unwrap(), original, "len {len}");
 }
 
@@ -50,13 +56,13 @@ fn encrypted(len: usize) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let plain = dir.path().join("a.bin");
     fs::write(&plain, data(len)).unwrap();
-    let enc = encrypt_path(&plain, None, PW, &opts()).unwrap();
+    let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
     (dir, enc)
 }
 
 fn decrypt_err(enc: &Path) -> Error {
     let out = enc.with_file_name("out.bin");
-    let err = decrypt_path(enc, Some(&out), PW, false).unwrap_err();
+    let err = decrypt_path(enc, Some(&out), &pw(), false).unwrap_err();
     assert!(!out.exists(), "failed decrypt must not leave output behind");
     // No stray temp files either.
     for e in fs::read_dir(enc.parent().unwrap()).unwrap() {
@@ -70,7 +76,7 @@ fn decrypt_err(enc: &Path) -> Error {
 fn wrong_password() {
     let (_d, enc) = encrypted(5000);
     let out = enc.with_file_name("out.bin");
-    let err = decrypt_path(&enc, Some(&out), b"wrong", false).unwrap_err();
+    let err = decrypt_path(&enc, Some(&out), &Credentials::password(b"wrong"), false).unwrap_err();
     assert!(matches!(err, Error::Authentication));
     assert!(!out.exists());
 }
@@ -93,8 +99,9 @@ fn tampered_body_each_chunk() {
 fn tampered_header() {
     let (_d, enc) = encrypted(2000);
     let original = fs::read(&enc).unwrap();
-    // reserved byte, salt, nonce prefix, chunk size, kind
-    for pos in [7, 24, 45, 58, 20, 6] {
+    // Fixed part: kind, reserved, chunk size, nonce prefix (start and end).
+    // Slot: count, type, reserved, KDF params, salt, wrap nonce, wrapped key, tag.
+    for pos in [6, 7, 8, 12, 30, 31, 32, 33, 40, 48, 70, 100, HEADER_LEN - 1] {
         let mut b = original.clone();
         b[pos] ^= 1;
         fs::write(&enc, &b).unwrap();
@@ -106,7 +113,8 @@ fn tampered_header() {
 fn rejects_absurd_kdf_params_before_kdf() {
     let (_d, enc) = encrypted(100);
     let mut b = fs::read(&enc).unwrap();
-    b[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mem = header_len(0) + 4; // first slot's Argon2 memory cost
+    b[mem..mem + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     fs::write(&enc, &b).unwrap();
     assert!(matches!(decrypt_err(&enc), Error::InvalidHeader(_)));
 }
@@ -161,8 +169,8 @@ fn encrypting_twice_differs() {
     let dir = tempfile::tempdir().unwrap();
     let plain = dir.path().join("a.bin");
     fs::write(&plain, data(500)).unwrap();
-    let a = encrypt_path(&plain, Some(&dir.path().join("1.radlock")), PW, &opts()).unwrap();
-    let b = encrypt_path(&plain, Some(&dir.path().join("2.radlock")), PW, &opts()).unwrap();
+    let a = encrypt_path(&plain, Some(&dir.path().join("1.radlock")), &pw(), &opts()).unwrap();
+    let b = encrypt_path(&plain, Some(&dir.path().join("2.radlock")), &pw(), &opts()).unwrap();
     assert_ne!(fs::read(a).unwrap(), fs::read(b).unwrap());
 }
 
@@ -171,19 +179,19 @@ fn refuses_to_overwrite_without_force() {
     let (dir, enc) = encrypted(10);
     let plain = dir.path().join("a.bin");
     assert!(matches!(
-        encrypt_path(&plain, None, PW, &opts()),
+        encrypt_path(&plain, None, &pw(), &opts()),
         Err(Error::OutputExists(_))
     ));
     let forced = EncryptOptions {
         force: true,
         ..opts()
     };
-    encrypt_path(&plain, None, PW, &forced).unwrap();
+    encrypt_path(&plain, None, &pw(), &forced).unwrap();
     assert!(matches!(
-        decrypt_path(&enc, Some(&plain), PW, false),
+        decrypt_path(&enc, Some(&plain), &pw(), false),
         Err(Error::OutputExists(_))
     ));
-    decrypt_path(&enc, Some(&plain), PW, true).unwrap();
+    decrypt_path(&enc, Some(&plain), &pw(), true).unwrap();
 }
 
 #[test]
@@ -196,11 +204,11 @@ fn folder_roundtrip() {
     fs::write(src.join("nested/mid.bin"), data(5000)).unwrap();
     fs::write(src.join("nested/deeper/zero.txt"), b"").unwrap();
 
-    let enc = encrypt_path(&src, None, PW, &opts()).unwrap();
+    let enc = encrypt_path(&src, None, &pw(), &opts()).unwrap();
     assert_eq!(enc, dir.path().join("docs.radlock"));
 
     let out = dir.path().join("restored");
-    decrypt_path(&enc, Some(&out), PW, false).unwrap();
+    decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
     assert_eq!(fs::read(out.join("top.txt")).unwrap(), b"hello");
     assert_eq!(fs::read(out.join("nested/mid.bin")).unwrap(), data(5000));
     assert_eq!(fs::read(out.join("nested/deeper/zero.txt")).unwrap(), b"");
@@ -213,7 +221,7 @@ fn folder_tamper_leaves_nothing() {
     let src = dir.path().join("docs");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("big.bin"), data(20_000)).unwrap();
-    let enc = encrypt_path(&src, None, PW, &opts()).unwrap();
+    let enc = encrypt_path(&src, None, &pw(), &opts()).unwrap();
 
     let mut b = fs::read(&enc).unwrap();
     let last = b.len() - 1;
@@ -221,7 +229,7 @@ fn folder_tamper_leaves_nothing() {
     fs::write(&enc, &b).unwrap();
 
     let out = dir.path().join("restored");
-    let err = decrypt_path(&enc, Some(&out), PW, false).unwrap_err();
+    let err = decrypt_path(&enc, Some(&out), &pw(), false).unwrap_err();
     assert!(matches!(err, Error::Authentication));
     assert!(!out.exists());
 }
@@ -231,7 +239,7 @@ fn refuses_output_inside_source_folder() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("docs");
     fs::create_dir_all(&src).unwrap();
-    let err = encrypt_path(&src, Some(&src.join("x.radlock")), PW, &opts()).unwrap_err();
+    let err = encrypt_path(&src, Some(&src.join("x.radlock")), &pw(), &opts()).unwrap_err();
     assert!(matches!(err, Error::Usage(_)));
 }
 
@@ -244,9 +252,9 @@ fn large_file_default_params() {
     let original = data(100 * 1024 * 1024 + 123);
     fs::write(&plain, &original).unwrap();
     let t = std::time::Instant::now();
-    let enc = encrypt_path(&plain, None, PW, &EncryptOptions::default()).unwrap();
+    let enc = encrypt_path(&plain, None, &pw(), &EncryptOptions::default()).unwrap();
     let out = dir.path().join("big.out");
-    decrypt_path(&enc, Some(&out), PW, false).unwrap();
+    decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
     eprintln!("100 MB encrypt+decrypt: {:?}", t.elapsed());
     assert_eq!(fs::read(&out).unwrap(), original);
 }
@@ -262,9 +270,9 @@ mod relock {
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("a.txt"), b"original").unwrap();
         fs::write(src.join("sub/b.bin"), data(4000)).unwrap();
-        let enc = encrypt_path(&src, None, PW, &opts()).unwrap();
+        let enc = encrypt_path(&src, None, &pw(), &opts()).unwrap();
         fs::remove_dir_all(&src).unwrap();
-        decrypt_path(&enc, None, PW, false).unwrap();
+        decrypt_path(&enc, None, &pw(), false).unwrap();
         (dir, src, enc)
     }
 
@@ -275,7 +283,7 @@ mod relock {
         fs::write(folder.join("new.txt"), b"added").unwrap();
         fs::remove_file(folder.join("sub/b.bin")).unwrap();
 
-        relock_folder(&folder, &enc, PW, &opts()).unwrap();
+        relock_folder(&folder, &enc, &pw(), &opts()).unwrap();
         assert!(!folder.exists(), "decrypted folder should be gone");
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
@@ -285,7 +293,7 @@ mod relock {
         assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
 
         let out = dir.path().join("check");
-        decrypt_path(&enc, Some(&out), PW, false).unwrap();
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
         assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"edited");
         assert_eq!(fs::read(out.join("new.txt")).unwrap(), b"added");
         assert!(!out.join("sub/b.bin").exists());
@@ -298,7 +306,7 @@ mod relock {
         let mut perms = fs::metadata(&f).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(&f, perms).unwrap();
-        relock_folder(&folder, &enc, PW, &opts()).unwrap();
+        relock_folder(&folder, &enc, &pw(), &opts()).unwrap();
         assert!(!folder.exists());
     }
 
@@ -313,7 +321,7 @@ mod relock {
             find_files_in_use(&folder).unwrap(),
             vec![folder.join("sub").join("b.bin")]
         );
-        let err = relock_folder(&folder, &enc, PW, &opts()).unwrap_err();
+        let err = relock_folder(&folder, &enc, &pw(), &opts()).unwrap_err();
         assert!(matches!(&err, Error::FilesInUse(v) if v.len() == 1), "{err:?}");
         assert!(folder.join("a.txt").exists(), "folder must be untouched");
         assert_eq!(fs::read(&enc).unwrap(), before, ".radlock must be unchanged");
@@ -321,7 +329,7 @@ mod relock {
         assert_eq!(names.len(), 2, "no staging/temp leftovers: {names:?}");
 
         drop(held);
-        relock_folder(&folder, &enc, PW, &opts()).unwrap();
+        relock_folder(&folder, &enc, &pw(), &opts()).unwrap();
         assert!(!folder.exists());
     }
 }
@@ -335,10 +343,10 @@ mod delete_original {
         let dir = tempfile::tempdir().unwrap();
         let plain = dir.path().join("a.bin");
         fs::write(&plain, data(3000)).unwrap();
-        let enc = encrypt_and_delete(&plain, None, PW, &opts()).unwrap();
+        let enc = encrypt_and_delete(&plain, None, &pw(), &opts()).unwrap();
         assert!(!plain.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no leftovers");
-        decrypt_path(&enc, None, PW, false).unwrap();
+        decrypt_path(&enc, None, &pw(), false).unwrap();
         assert_eq!(fs::read(&plain).unwrap(), data(3000));
     }
 
@@ -350,7 +358,7 @@ mod delete_original {
         let mut p = fs::metadata(&plain).unwrap().permissions();
         p.set_readonly(true);
         fs::set_permissions(&plain, p).unwrap();
-        encrypt_and_delete(&plain, None, PW, &opts()).unwrap();
+        encrypt_and_delete(&plain, None, &pw(), &opts()).unwrap();
         assert!(!plain.exists());
     }
 
@@ -360,9 +368,9 @@ mod delete_original {
         let src = dir.path().join("docs");
         fs::create_dir_all(src.join("n")).unwrap();
         fs::write(src.join("n/f.txt"), b"hello").unwrap();
-        let enc = encrypt_and_delete(&src, None, PW, &opts()).unwrap();
+        let enc = encrypt_and_delete(&src, None, &pw(), &opts()).unwrap();
         assert!(!src.exists());
-        decrypt_path(&enc, None, PW, false).unwrap();
+        decrypt_path(&enc, None, &pw(), false).unwrap();
         assert_eq!(fs::read(src.join("n/f.txt")).unwrap(), b"hello");
     }
 
@@ -372,7 +380,7 @@ mod delete_original {
         let plain = dir.path().join("a.txt");
         fs::write(&plain, b"keep me").unwrap();
         fs::write(dir.path().join("a.txt.radlock"), b"old").unwrap();
-        let err = encrypt_and_delete(&plain, None, PW, &opts()).unwrap_err();
+        let err = encrypt_and_delete(&plain, None, &pw(), &opts()).unwrap_err();
         assert!(matches!(err, Error::OutputExists(_)));
         assert_eq!(fs::read(&plain).unwrap(), b"keep me");
         assert_eq!(fs::read(dir.path().join("a.txt.radlock")).unwrap(), b"old");
@@ -385,10 +393,298 @@ mod delete_original {
         let plain = dir.path().join("a.txt");
         fs::write(&plain, b"busy").unwrap();
         let held = fs::File::open(&plain).unwrap();
-        let err = encrypt_and_delete(&plain, None, PW, &opts()).unwrap_err();
+        let err = encrypt_and_delete(&plain, None, &pw(), &opts()).unwrap_err();
         assert!(matches!(err, Error::FilesInUse(_)));
         assert!(plain.exists());
         assert!(!dir.path().join("a.txt.radlock").exists());
         drop(held);
+    }
+}
+
+mod keyfile {
+    use super::*;
+
+    fn kf(dir: &Path, name: &str, content: &[u8]) -> std::path::PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn with_kf(path: &Path) -> Credentials {
+        Credentials::with_keyfile(PASSWORD, path).unwrap()
+    }
+
+    #[test]
+    fn file_and_folder_roundtrip_with_keyfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = kf(dir.path(), "photo.jpg", &data(70_000));
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(5000)).unwrap();
+        let enc = encrypt_path(&plain, None, &with_kf(&key), &opts()).unwrap();
+        assert!(radlock::needs_keyfile(&enc).unwrap());
+        let out = dir.path().join("out.bin");
+        decrypt_path(&enc, Some(&out), &with_kf(&key), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data(5000));
+
+        let src = dir.path().join("docs");
+        fs::create_dir_all(src.join("n")).unwrap();
+        fs::write(src.join("n/f.txt"), b"hello").unwrap();
+        let enc = encrypt_path(&src, None, &with_kf(&key), &opts()).unwrap();
+        let out = dir.path().join("docs-out");
+        decrypt_path(&enc, Some(&out), &with_kf(&key), false).unwrap();
+        assert_eq!(fs::read(out.join("n/f.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn keyfile_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = kf(dir.path(), "key", b"the right key");
+        let other = kf(dir.path(), "other", b"the wrong key");
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(100)).unwrap();
+        let enc = encrypt_path(&plain, None, &with_kf(&key), &opts()).unwrap();
+        let out = dir.path().join("out");
+
+        let err = |c: &Credentials| decrypt_path(&enc, Some(&out), c, false).unwrap_err();
+        assert!(matches!(err(&pw()), Error::KeyfileRequired));
+        assert!(matches!(err(&with_kf(&other)), Error::Authentication));
+        let wrong_pw = Credentials::with_keyfile(b"nope", &key).unwrap();
+        assert!(matches!(err(&wrong_pw), Error::Authentication));
+        assert!(!out.exists());
+
+        // A keyfile on a file that doesn't use one is reported, not silently ignored.
+        let plain_enc =
+            encrypt_path(&plain, Some(&dir.path().join("p.radlock")), &pw(), &opts()).unwrap();
+        assert!(!radlock::needs_keyfile(&plain_enc).unwrap());
+        assert!(matches!(
+            decrypt_path(&plain_enc, Some(&out), &with_kf(&key), false),
+            Err(Error::KeyfileNotUsed)
+        ));
+
+        // An empty keyfile is refused up front.
+        let empty = kf(dir.path(), "empty", b"");
+        assert!(Credentials::with_keyfile(PASSWORD, &empty).is_err());
+    }
+
+    #[test]
+    fn edited_keyfile_no_longer_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = kf(dir.path(), "key", b"original contents");
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(10)).unwrap();
+        let enc = encrypt_path(&plain, None, &with_kf(&key), &opts()).unwrap();
+        fs::write(&key, b"original contents!").unwrap();
+        assert!(matches!(
+            decrypt_path(&enc, Some(&dir.path().join("o")), &with_kf(&key), false),
+            Err(Error::Authentication)
+        ));
+    }
+}
+
+mod change_password {
+    use super::*;
+    use radlock::change_credentials;
+
+    fn new_pw() -> Credentials {
+        Credentials::password(b"a brand new password")
+    }
+
+    fn body(path: &Path) -> Vec<u8> {
+        fs::read(path).unwrap()[HEADER_LEN..].to_vec()
+    }
+
+    #[test]
+    fn new_password_works_old_does_not_and_body_is_untouched() {
+        let (dir, enc) = encrypted(3 * CHUNK as usize + 5);
+        let before = body(&enc);
+        change_credentials(&enc, &pw(), &new_pw()).unwrap();
+        assert_eq!(body(&enc), before, "only the header may change");
+        assert!(!dir.path().join("a.bin.radlock-rekey").exists(), "backup removed");
+
+        let out = dir.path().join("out.bin");
+        assert!(matches!(
+            decrypt_path(&enc, Some(&out), &pw(), false),
+            Err(Error::Authentication)
+        ));
+        decrypt_path(&enc, Some(&out), &new_pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data(3 * CHUNK as usize + 5));
+    }
+
+    #[test]
+    fn wrong_current_password_changes_nothing() {
+        let (_d, enc) = encrypted(100);
+        let before = fs::read(&enc).unwrap();
+        let err = change_credentials(&enc, &Credentials::password(b"x"), &new_pw()).unwrap_err();
+        assert!(matches!(err, Error::Authentication));
+        assert_eq!(fs::read(&enc).unwrap(), before);
+    }
+
+    #[test]
+    fn add_and_remove_a_keyfile() {
+        let (dir, enc) = encrypted(2000);
+        let key = dir.path().join("key");
+        fs::write(&key, b"usb stick secret").unwrap();
+        let with_kf = Credentials::with_keyfile(b"pw2", &key).unwrap();
+
+        change_credentials(&enc, &pw(), &with_kf).unwrap();
+        assert!(radlock::needs_keyfile(&enc).unwrap());
+        decrypt_path(&enc, Some(&dir.path().join("o1")), &with_kf, false).unwrap();
+
+        change_credentials(&enc, &with_kf, &pw()).unwrap();
+        assert!(!radlock::needs_keyfile(&enc).unwrap());
+        decrypt_path(&enc, Some(&dir.path().join("o2")), &pw(), false).unwrap();
+    }
+
+    #[test]
+    fn interrupted_change_is_rolled_back_on_next_open() {
+        let (dir, enc) = encrypted(1500);
+        let original = fs::read(&enc).unwrap();
+        // Simulate a crash mid-write: backup saved, header half-overwritten.
+        let backup = dir.path().join("a.bin.radlock-rekey");
+        fs::write(&backup, &original[..HEADER_LEN]).unwrap();
+        let mut torn = original.clone();
+        for b in &mut torn[HEADER_LEN - 40..HEADER_LEN] {
+            *b = 0;
+        }
+        fs::write(&enc, &torn).unwrap();
+
+        decrypt_path(&enc, Some(&dir.path().join("out")), &pw(), false).unwrap();
+        assert!(!backup.exists());
+        assert_eq!(fs::read(&enc).unwrap(), original);
+    }
+
+    #[test]
+    fn unrelated_backup_is_left_alone() {
+        let (dir, enc) = encrypted(100);
+        let (_d2, other) = encrypted(100);
+        let backup = dir.path().join("a.bin.radlock-rekey");
+        let foreign = fs::read(&other).unwrap()[..HEADER_LEN].to_vec();
+        fs::write(&backup, &foreign).unwrap();
+        let before = fs::read(&enc).unwrap();
+        decrypt_path(&enc, Some(&dir.path().join("out")), &pw(), false).unwrap();
+        assert_eq!(fs::read(&enc).unwrap(), before, "must not take another file's header");
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn v1_files_are_refused_with_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("v1.radlock");
+        fs::copy("tests/fixtures/v1-file.radlock", &v1).unwrap();
+        assert!(matches!(
+            change_credentials(&v1, &pw(), &new_pw()),
+            Err(Error::Usage(_))
+        ));
+    }
+
+    /// Slow: 1 GB file with production KDF settings; the change should take about as
+    /// long as two key derivations. Run with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn large_file_changes_password_quickly() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("big.bin");
+        {
+            let f = fs::File::create(&plain).unwrap();
+            f.set_len(1024 * 1024 * 1024).unwrap();
+        }
+        let enc = encrypt_path(&plain, None, &pw(), &EncryptOptions::default()).unwrap();
+        let t = std::time::Instant::now();
+        change_credentials(&enc, &pw(), &new_pw()).unwrap();
+        let took = t.elapsed();
+        eprintln!("1 GB password change: {took:?}");
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+        radlock::verify_path(&enc, &new_pw()).unwrap();
+    }
+}
+
+mod v1_compat {
+    use super::*;
+
+    /// Written by Radlock 0.2 (format v1) before format v2 existed.
+    #[test]
+    fn decrypts_v1_file_and_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("hello.txt");
+        decrypt_path(Path::new("tests/fixtures/v1-file.radlock"), Some(&out), &pw(), false)
+            .unwrap();
+        let expected: Vec<u8> = (0..3000u32).map(|i| (i * 31 % 251) as u8).collect();
+        assert_eq!(fs::read(&out).unwrap(), expected);
+
+        let folder = dir.path().join("folder");
+        decrypt_path(Path::new("tests/fixtures/v1-folder.radlock"), Some(&folder), &pw(), false)
+            .unwrap();
+        assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(folder.join("sub/b.txt")).unwrap(), b"beta");
+    }
+
+    #[test]
+    fn v1_rejects_wrong_password_and_keyfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new("tests/fixtures/v1-file.radlock");
+        assert!(!radlock::needs_keyfile(fixture).unwrap());
+        let out = dir.path().join("o");
+        assert!(matches!(
+            decrypt_path(fixture, Some(&out), &Credentials::password(b"nope"), false),
+            Err(Error::Authentication)
+        ));
+        let key = dir.path().join("k");
+        fs::write(&key, b"k").unwrap();
+        let with_key = Credentials::with_keyfile(PASSWORD, &key).unwrap();
+        assert!(matches!(
+            decrypt_path(fixture, Some(&out), &with_key, false),
+            Err(Error::KeyfileNotUsed)
+        ));
+    }
+}
+
+mod existing_folder {
+    use super::*;
+    use radlock::{free_path, inspect, PayloadKind};
+
+    #[test]
+    fn inspect_reads_kind_and_keyfile_need() {
+        let (dir, file_enc) = encrypted(10);
+        let info = inspect(&file_enc).unwrap();
+        assert_eq!((info.kind, info.needs_keyfile), (PayloadKind::File, false));
+
+        let src = dir.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        let key = dir.path().join("k");
+        fs::write(&key, b"k").unwrap();
+        let creds = Credentials::with_keyfile(PASSWORD, &key).unwrap();
+        let enc = encrypt_path(&src, None, &creds, &opts()).unwrap();
+        let info = inspect(&enc).unwrap();
+        assert_eq!((info.kind, info.needs_keyfile), (PayloadKind::Folder, true));
+    }
+
+    #[test]
+    fn free_path_numbers_clashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Test Folder");
+        assert_eq!(free_path(&folder), folder);
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(dir.path().join("Test Folder (2)")).unwrap();
+        assert_eq!(free_path(&folder), dir.path().join("Test Folder (3)"));
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(free_path(&file), dir.path().join("notes (2).txt"));
+    }
+
+    #[test]
+    fn existing_folder_is_never_replaced_but_free_name_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Test Folder");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let enc = encrypt_path(&src, None, &pw(), &opts()).unwrap();
+        assert!(matches!(
+            decrypt_path(&enc, None, &pw(), true),
+            Err(Error::OutputExists(_))
+        ));
+        let out = free_path(&src);
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"alpha", "original untouched");
     }
 }
