@@ -67,6 +67,35 @@ fn parent_dir(p: &Path) -> &Path {
     }
 }
 
+/// What gets encrypted.
+enum Source<'a> {
+    File(&'a Path),
+    Folder(&'a Path),
+    /// Several files and folders, combined into one archive (decrypts to a folder).
+    Items(&'a [PathBuf]),
+}
+
+impl Source<'_> {
+    fn kind(&self) -> PayloadKind {
+        match self {
+            Source::File(_) => PayloadKind::File,
+            Source::Folder(_) | Source::Items(_) => PayloadKind::Folder,
+        }
+    }
+}
+
+/// Refuses an output inside a folder being archived (it would archive itself).
+fn check_output_outside(folder: &Path, output: &Path) -> Result<()> {
+    let src = fs::canonicalize(folder)?;
+    let dst = fs::canonicalize(parent_dir(output))?;
+    if dst.starts_with(&src) {
+        return Err(Error::Usage(
+            "output must not be inside the folder being encrypted".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Encrypts a file or folder. Returns the output path.
 pub fn encrypt_path(
     input: &Path,
@@ -74,11 +103,10 @@ pub fn encrypt_path(
     creds: &Credentials,
     opts: &EncryptOptions,
 ) -> Result<PathBuf> {
-    let meta = fs::metadata(input)?;
-    let kind = if meta.is_dir() {
-        PayloadKind::Folder
+    let source = if fs::metadata(input)?.is_dir() {
+        Source::Folder(input)
     } else {
-        PayloadKind::File
+        Source::File(input)
     };
     let output = match output {
         Some(o) => o.to_path_buf(),
@@ -87,17 +115,117 @@ pub fn encrypt_path(
     if output.exists() && !opts.force {
         return Err(Error::OutputExists(output));
     }
-    let out_dir = parent_dir(&output);
-    if kind == PayloadKind::Folder {
-        // Writing the output inside the folder being archived would archive itself.
-        let src = fs::canonicalize(input)?;
-        let dst = fs::canonicalize(out_dir)?;
-        if dst.starts_with(&src) {
-            return Err(Error::Usage(
-                "output must not be inside the folder being encrypted".into(),
-            ));
+    if let Source::Folder(folder) = source {
+        check_output_outside(folder, &output)?;
+    }
+    encrypt_source(source, output, creds, opts)
+}
+
+/// Encrypts several files and folders into one `.radlock`, which decrypts to a folder
+/// named after it holding them all. Items keep their names, so they must be distinct.
+pub fn encrypt_items(
+    items: &[PathBuf],
+    output: &Path,
+    creds: &Credentials,
+    opts: &EncryptOptions,
+) -> Result<PathBuf> {
+    if items.is_empty() {
+        return Err(Error::Usage("nothing to encrypt".into()));
+    }
+    let mut names = std::collections::HashSet::new();
+    for item in items {
+        let name = item
+            .file_name()
+            .ok_or_else(|| Error::Usage(format!("{} has no name", item.display())))?;
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(Error::Usage(format!(
+                "two items are named {}",
+                name.to_string_lossy()
+            )));
         }
     }
+    if output.exists() && !opts.force {
+        return Err(Error::OutputExists(output.to_path_buf()));
+    }
+    for item in items {
+        if fs::metadata(item)?.is_dir() {
+            check_output_outside(item, output)?;
+        }
+    }
+    encrypt_source(Source::Items(items), output.to_path_buf(), creds, opts)
+}
+
+/// Like [`encrypt_items`], then deletes the originals once the result is verified.
+/// Refuses up front if anything is open elsewhere. Normal deletes (no Recycle Bin).
+pub fn encrypt_items_and_delete(
+    items: &[PathBuf],
+    output: &Path,
+    creds: &Credentials,
+    opts: &EncryptOptions,
+) -> Result<PathBuf> {
+    if output.exists() && !opts.force {
+        return Err(Error::OutputExists(output.to_path_buf()));
+    }
+    let mut in_use = Vec::new();
+    for item in items {
+        if fs::symlink_metadata(item)?.is_dir() {
+            in_use.extend(find_files_in_use(item)?);
+        } else if file_in_use(item) {
+            in_use.push(item.clone());
+        }
+    }
+    if !in_use.is_empty() {
+        return Err(Error::FilesInUse(in_use));
+    }
+    let name = output
+        .file_name()
+        .ok_or_else(|| Error::Usage("output has no file name".into()))?;
+    let tmp_enc = unused_sibling(parent_dir(output), name, "new");
+    let attempt = (|| -> Result<()> {
+        let o = EncryptOptions {
+            force: false,
+            ..opts.clone()
+        };
+        encrypt_items(items, &tmp_enc, creds, &o)?;
+        verify_path(&tmp_enc, creds)?;
+        fs::rename(&tmp_enc, output)?;
+        Ok(())
+    })();
+    if let Err(e) = attempt {
+        let _ = fs::remove_file(&tmp_enc);
+        return Err(e);
+    }
+    let failed: Vec<String> = items
+        .iter()
+        .filter(|item| {
+            let r = if item.is_dir() {
+                remove_tree(item)
+            } else {
+                remove_file_forced(item)
+            };
+            r.is_err()
+        })
+        .map(|item| item.display().to_string())
+        .collect();
+    if !failed.is_empty() {
+        return Err(Error::Usage(format!(
+            "encrypted to {}, but could not delete: {}",
+            output.display(),
+            failed.join(", ")
+        )));
+    }
+    Ok(output.to_path_buf())
+}
+
+/// Encrypts `source` to `output` (checks already done), via a temp file.
+fn encrypt_source(
+    source: Source<'_>,
+    output: PathBuf,
+    creds: &Credentials,
+    opts: &EncryptOptions,
+) -> Result<PathBuf> {
+    let kind = source.kind();
+    let out_dir = parent_dir(&output);
 
     // Envelope encryption: a random data key encrypts the body; the slot wraps it.
     let mut header = Header::new(kind, opts.chunk_size)?;
@@ -122,7 +250,7 @@ pub fn encrypt_path(
         let parity = ParityWriter::new(sink, chunk)?;
         let writer = EncryptWriter::new(parity, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        let mut sink = write_payload(writer, kind, input)?.finish()?;
+        let mut sink = write_payload(writer, &source)?.finish()?;
         // Copy of the header at the end, then its length and a marker, so a damaged
         // header can be recovered.
         sink.write_all(&header_bytes)?;
@@ -132,7 +260,7 @@ pub fn encrypt_path(
     } else {
         let writer = EncryptWriter::new(sink, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        write_payload(writer, kind, input)?.flush()?;
+        write_payload(writer, &source)?.flush()?;
     }
     tmp.as_file().sync_all()?;
 
@@ -148,18 +276,15 @@ pub fn encrypt_path(
     Ok(output)
 }
 
-/// Encrypts the file's contents or the folder's archive into `writer`.
-fn write_payload<W: Write>(
-    mut writer: EncryptWriter<W>,
-    kind: PayloadKind,
-    input: &Path,
-) -> Result<W> {
-    match kind {
-        PayloadKind::File => {
+/// Encrypts the file's contents, or the archive of the folder or items, into `writer`.
+fn write_payload<W: Write>(mut writer: EncryptWriter<W>, source: &Source<'_>) -> Result<W> {
+    match source {
+        Source::File(input) => {
             let mut src = BufReader::new(File::open(input)?);
             io::copy(&mut src, &mut writer)?;
         }
-        PayloadKind::Folder => archive::pack_folder(&mut writer, input)?,
+        Source::Folder(input) => archive::pack_folder(&mut writer, input)?,
+        Source::Items(items) => archive::pack_items(&mut writer, items)?,
     }
     Ok(writer.finish()?)
 }

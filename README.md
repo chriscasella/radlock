@@ -186,6 +186,26 @@ If the file was encrypted with a keyfile, the window asks for that too.
   <img src="assets/screenshot-decrypt.png" width="462" alt="The Radlock Decrypt window">
 </p>
 
+### Several files at once
+
+Select several files or folders in Explorer and choose **Encrypt with Radlock**: one
+window opens for all of them (up to 100), and you choose:
+
+- **Encrypt each item separately**, giving one `.radlock` per item with the same
+  password, or
+- **Combine into one .radlock**: name it, and it decrypts to a folder of that name
+  holding everything.
+
+Selecting several `.radlock` files and choosing **Decrypt with Radlock** decrypts them
+all with one password. If some need a keyfile, the window asks for it and uses it only
+on those.
+
+Afterwards the window lists each item with its result. One failure (a wrong password,
+a file in use) doesn't stop the others.
+
+> This applies to Radlock's entry on the Windows 11 main menu. In the classic "Show
+> more options" menu, Windows opens one window per item.
+
 ### Unlocked folder sessions
 
 When you decrypt a **folder**, the window stays open and the folder opens in Explorer:
@@ -532,8 +552,9 @@ The command-line tool and the file format are cross-platform, but Radlock is
 developed and tested on Windows. Explorer integration is Windows-only.
 
 **Can I encrypt several files at once?**
-Put them in a folder and encrypt the folder. (Selecting multiple files in Explorer
-opens one password window per file.)
+Yes: select them all and choose **Encrypt with Radlock**. See
+[Several files at once](#several-files-at-once). (In the classic "Show more options"
+menu, Windows still opens one window per file.)
 
 ## Uninstalling
 

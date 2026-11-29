@@ -9,6 +9,9 @@
 // No console window when launched from Explorer.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[path = "gui/batch.rs"]
+mod batch;
+
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
     change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
@@ -1453,7 +1456,8 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------------
 
 enum Launch {
-    Run(Action, PathBuf),
+    /// One path: the usual window. Several: one batch window for all of them.
+    Run(Action, Vec<PathBuf>),
     /// Started with no arguments (e.g. double-clicked after download).
     Setup,
     Usage,
@@ -1461,23 +1465,29 @@ enum Launch {
 
 fn parse_args() -> Launch {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let paths = |a: &[std::ffi::OsString]| a.iter().map(PathBuf::from).collect::<Vec<_>>();
     match args.as_slice() {
         [] if cfg!(windows) => Launch::Setup,
-        [verb, path] if verb == "encrypt" => Launch::Run(Action::Encrypt, PathBuf::from(path)),
-        [verb, path] if verb == "decrypt" => Launch::Run(Action::Decrypt, PathBuf::from(path)),
-        // Bare path ("Open with", drag onto the exe): decide by extension.
-        [path] => {
-            let path = PathBuf::from(path);
-            let is_enc = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("radlock"));
+        [verb, rest @ ..] if verb == "encrypt" && !rest.is_empty() => {
+            Launch::Run(Action::Encrypt, paths(rest))
+        }
+        [verb, rest @ ..] if verb == "decrypt" && !rest.is_empty() => {
+            Launch::Run(Action::Decrypt, paths(rest))
+        }
+        // Bare paths ("Open with", drag onto the exe): decrypt if they're all .radlock.
+        [_, ..] => {
+            let all = paths(&args);
+            let all_enc = all.iter().all(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(radlock::ops::EXTENSION))
+            });
             Launch::Run(
-                if is_enc {
+                if all_enc {
                     Action::Decrypt
                 } else {
                     Action::Encrypt
                 },
-                path,
+                all,
             )
         }
         _ => Launch::Usage,
@@ -1488,6 +1498,8 @@ fn main() -> eframe::Result {
     let launch = parse_args();
     // First-frame estimate only; the window then sizes itself to its content.
     let height = match &launch {
+        // Start small: the window grows to fit its content (it never shrinks).
+        Launch::Run(_, paths) if paths.len() > 1 => 300.0,
         Launch::Run(Action::Encrypt, _) => 380.0,
         Launch::Run(Action::Decrypt, _) => 270.0,
         Launch::Setup => 300.0,
@@ -1515,9 +1527,11 @@ fn main() -> eframe::Result {
             apply_theme(&cc.egui_ctx);
             let logo = load_logo(&cc.egui_ctx);
             Ok(match launch {
-                Launch::Run(action, path) => {
+                Launch::Run(action, mut paths) if paths.len() == 1 => {
+                    let path = paths.remove(0);
                     Box::new(App::new(logo, action, path)) as Box<dyn eframe::App>
                 }
+                Launch::Run(action, paths) => Box::new(batch::BatchApp::new(logo, action, paths)),
                 #[cfg(windows)]
                 Launch::Setup => Box::new(Setup::new(logo)),
                 #[cfg(not(windows))]
@@ -1552,7 +1566,7 @@ impl eframe::App for Usage {
                  file, or right-click a file or folder.",
                 );
                 ui.label(
-                    RichText::new("radlock-gui [encrypt|decrypt] <path>")
+                    RichText::new("radlock-gui [encrypt|decrypt] <path>...")
                         .monospace()
                         .color(palette::TEXT_FAINT),
                 );

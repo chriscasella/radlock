@@ -1084,3 +1084,98 @@ mod recovery_data {
         }
     }
 }
+
+mod combined_items {
+    use super::*;
+    use radlock::{encrypt_items, encrypt_items_and_delete};
+
+    /// Two files and a folder side by side, like a multi-selection in Explorer.
+    fn selection() -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("report.pdf");
+        let b = dir.path().join("notes.txt");
+        let c = dir.path().join("Photos");
+        fs::write(&a, data(5000)).unwrap();
+        fs::write(&b, b"notes").unwrap();
+        fs::create_dir_all(c.join("2024")).unwrap();
+        fs::write(c.join("2024/img.jpg"), data(3000)).unwrap();
+        (dir, vec![a, b, c])
+    }
+
+    #[test]
+    fn combined_archive_decrypts_to_a_folder_of_the_items() {
+        let (dir, items) = selection();
+        let out = dir.path().join("report and 2 more.radlock");
+        encrypt_items(&items, &out, &pw(), &opts()).unwrap();
+        assert!(items.iter().all(|i| i.exists()), "originals kept");
+        let info = radlock::inspect(&out).unwrap();
+        assert_eq!(info.kind, radlock::PayloadKind::Folder);
+
+        let restored = dir.path().join("restored");
+        decrypt_path(&out, Some(&restored), &pw(), false).unwrap();
+        assert_eq!(fs::read(restored.join("report.pdf")).unwrap(), data(5000));
+        assert_eq!(fs::read(restored.join("notes.txt")).unwrap(), b"notes");
+        assert_eq!(fs::read(restored.join("Photos/2024/img.jpg")).unwrap(), data(3000));
+    }
+
+    #[test]
+    fn combined_with_recovery_and_delete_originals() {
+        let (dir, items) = selection();
+        let out = dir.path().join("bundle.radlock");
+        encrypt_items_and_delete(&items, &out, &pw(), &ropts()).unwrap();
+        assert!(items.iter().all(|i| !i.exists()), "originals deleted");
+        assert!(radlock::inspect(&out).unwrap().recovery);
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec!["bundle.radlock"], "no leftovers");
+        let restored = dir.path().join("bundle");
+        decrypt_path(&out, None, &pw(), false).unwrap();
+        assert_eq!(fs::read(restored.join("notes.txt")).unwrap(), b"notes");
+    }
+
+    #[test]
+    fn refuses_existing_output_duplicates_and_output_inside_an_item() {
+        let (dir, items) = selection();
+        let out = dir.path().join("x.radlock");
+        fs::write(&out, b"old").unwrap();
+        assert!(matches!(encrypt_items(&items, &out, &pw(), &opts()), Err(Error::OutputExists(_))));
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+
+        let inside = items[2].join("x.radlock");
+        assert!(matches!(encrypt_items(&items, &inside, &pw(), &opts()), Err(Error::Usage(_))));
+
+        let dup = vec![items[0].clone(), items[0].clone()];
+        let out2 = dir.path().join("y.radlock");
+        assert!(matches!(encrypt_items(&dup, &out2, &pw(), &opts()), Err(Error::Usage(_))));
+        assert!(!out2.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_item_blocks_delete_and_changes_nothing() {
+        let (dir, items) = selection();
+        let held = fs::File::open(&items[1]).unwrap();
+        let out = dir.path().join("bundle.radlock");
+        assert!(matches!(
+            encrypt_items_and_delete(&items, &out, &pw(), &opts()),
+            Err(Error::FilesInUse(_))
+        ));
+        assert!(!out.exists());
+        assert!(items.iter().all(|i| i.exists()));
+        drop(held);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_among_items_are_refused() {
+        let (dir, mut items) = selection();
+        let link = dir.path().join("link.txt");
+        if std::os::windows::fs::symlink_file(&items[1], &link).is_err() {
+            eprintln!("skipped: this account can't create symbolic links");
+            return;
+        }
+        items.push(link);
+        let out = dir.path().join("bundle.radlock");
+        assert!(matches!(encrypt_items(&items, &out, &pw(), &opts()), Err(Error::FolderHasLinks(_))));
+        assert!(!out.exists());
+    }
+}
