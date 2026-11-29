@@ -24,6 +24,12 @@ pub const MAGIC: &[u8; 4] = b"RDLK";
 pub const VERSION: u8 = 2;
 pub const VERSION_V1: u8 = 1;
 pub const ALG_XCHACHA20POLY1305_STREAM_BE32: u8 = 1;
+/// Same cipher, plus Reed-Solomon recovery data and a copy of the header at the end
+/// (see `recovery`). v2 only.
+pub const ALG_XCHACHA20POLY1305_STREAM_BE32_RS: u8 = 2;
+/// Marks the end of a file with recovery data: `[header copy][u32 header length][this]`.
+pub const COPY_MAGIC: &[u8; 8] = b"RDLKCOPY";
+pub const COPY_FOOTER_LEN: usize = 4 + COPY_MAGIC.len();
 
 pub const SALT_LEN: usize = 16;
 /// XChaCha20 nonce (24) minus STREAM-BE32 overhead (4-byte counter + 1-byte last flag).
@@ -120,6 +126,13 @@ impl KdfParams {
     }
 }
 
+fn validate_recovery_chunk(chunk_size: u32) -> Result<()> {
+    if chunk_size % 2 != 0 {
+        return Err(Error::InvalidHeader("recovery data needs an even chunk size"));
+    }
+    Ok(())
+}
+
 fn validate_chunk(chunk_size: u32) -> Result<()> {
     if !(MIN_CHUNK..=MAX_CHUNK).contains(&chunk_size) {
         return Err(Error::InvalidHeader("chunk size out of range"));
@@ -196,6 +209,8 @@ impl Slot {
 pub struct Header {
     pub kind: PayloadKind,
     pub chunk_size: u32,
+    /// Algorithm 2: the body carries recovery data and the header is repeated at the end.
+    pub recovery: bool,
     pub nonce_prefix: [u8; NONCE_PREFIX_LEN],
     pub slots: Vec<Slot>,
 }
@@ -207,9 +222,26 @@ impl Header {
         Ok(Self {
             kind,
             chunk_size,
+            recovery: false,
             nonce_prefix: random()?,
             slots: Vec::new(),
         })
+    }
+
+    /// Switches to algorithm 2 (recovery data). The chunk size must be even, because
+    /// Reed-Solomon shards (chunk + 16-byte tag) must be.
+    pub fn with_recovery(mut self) -> Result<Self> {
+        validate_recovery_chunk(self.chunk_size)?;
+        self.recovery = true;
+        Ok(self)
+    }
+
+    fn algorithm(&self) -> u8 {
+        if self.recovery {
+            ALG_XCHACHA20POLY1305_STREAM_BE32_RS
+        } else {
+            ALG_XCHACHA20POLY1305_STREAM_BE32
+        }
     }
 
     /// The part every body chunk authenticates. Independent of the slots, so slots can
@@ -218,7 +250,7 @@ impl Header {
         let mut b = [0u8; FIXED_LEN];
         b[0..4].copy_from_slice(MAGIC);
         b[4] = VERSION;
-        b[5] = ALG_XCHACHA20POLY1305_STREAM_BE32;
+        b[5] = self.algorithm();
         b[6] = self.kind as u8;
         b[7] = 0;
         b[8..12].copy_from_slice(&self.chunk_size.to_le_bytes());
@@ -250,15 +282,20 @@ impl Header {
         let mut fixed = [0u8; FIXED_LEN];
         fixed[..5].copy_from_slice(&prefix);
         read_exact(r, &mut fixed[5..])?;
-        if fixed[5] != ALG_XCHACHA20POLY1305_STREAM_BE32 {
-            return Err(Error::UnsupportedAlgorithm(fixed[5]));
-        }
+        let recovery = match fixed[5] {
+            ALG_XCHACHA20POLY1305_STREAM_BE32 => false,
+            ALG_XCHACHA20POLY1305_STREAM_BE32_RS => true,
+            other => return Err(Error::UnsupportedAlgorithm(other)),
+        };
         let kind = PayloadKind::from_byte(fixed[6])?;
         if fixed[7] != 0 {
             return Err(Error::InvalidHeader("reserved byte is not zero"));
         }
         let chunk_size = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
         validate_chunk(chunk_size)?;
+        if recovery {
+            validate_recovery_chunk(chunk_size)?;
+        }
         let mut count = [0u8; 1];
         read_exact(r, &mut count)?;
         if count[0] == 0 || count[0] > MAX_SLOTS {
@@ -273,6 +310,7 @@ impl Header {
         Ok(Self {
             kind,
             chunk_size,
+            recovery,
             nonce_prefix: fixed[12..31].try_into().unwrap(),
             slots,
         })
@@ -465,6 +503,22 @@ mod tests {
         assert!(h.needs_keyfile());
         h.slots.push(slot(SlotKind::Password));
         assert!(!h.needs_keyfile());
+    }
+
+    #[test]
+    fn recovery_flag_roundtrips_and_needs_even_chunks() {
+        let mut h = header(1).with_recovery().unwrap();
+        assert_eq!(h.fixed_bytes()[5], ALG_XCHACHA20POLY1305_STREAM_BE32_RS);
+        match read_header(&mut h.to_bytes().as_slice()).unwrap() {
+            AnyHeader::V2(parsed) => assert!(parsed.recovery),
+            other => panic!("{other:?}"),
+        }
+        h.chunk_size = 4097;
+        assert!(h.clone().with_recovery().is_err());
+        assert!(read_header(&mut h.to_bytes().as_slice()).is_err());
+        let mut b = header(1).to_bytes();
+        b[5] = 3;
+        assert!(matches!(read_header(&mut b.as_slice()), Err(Error::UnsupportedAlgorithm(3))));
     }
 
     #[test]

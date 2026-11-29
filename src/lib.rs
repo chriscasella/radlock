@@ -7,6 +7,7 @@ pub mod header;
 pub mod kdf;
 pub mod keys;
 pub mod ops;
+pub mod recovery;
 #[cfg(windows)]
 pub mod shell;
 pub mod stream;

@@ -24,6 +24,11 @@ pub enum Error {
     #[error("wrong password or keyfile, or the file is corrupted")]
     Authentication,
 
+    #[error(
+        "the file is damaged (or was tampered with) beyond what its recovery data can repair"
+    )]
+    Unrepairable,
+
     #[error("this file needs a keyfile as well as the password")]
     KeyfileRequired,
 

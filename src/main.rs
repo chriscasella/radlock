@@ -3,7 +3,7 @@ mod cli;
 use clap::Parser;
 use cli::{Cli, Command};
 use radlock::{
-    change_credentials, decrypt_path, encrypt_and_delete, encrypt_path, keyfile_hash,
+    change_credentials, encrypt_and_delete, encrypt_path, keyfile_hash,
     Credentials, EncryptOptions, Error, Result,
 };
 use std::path::Path;
@@ -53,6 +53,7 @@ fn run(cli: Cli) -> Result<()> {
             force,
             delete_original,
             keyfile,
+            recovery,
         } => {
             // Hash the keyfile before prompting, so a bad path fails fast.
             let keyfile = keyfile.as_deref().map(keyfile_hash).transpose()?;
@@ -63,6 +64,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             let opts = EncryptOptions {
                 force,
+                recovery,
                 ..Default::default()
             };
             eprintln!("Encrypting...");
@@ -86,8 +88,20 @@ fn run(cli: Cli) -> Result<()> {
             let pw = prompt("Password: ")?;
             let creds = credentials(&pw, keyfile.as_deref())?;
             eprintln!("Decrypting...");
-            let out = decrypt_path(&input, output.as_deref(), &creds, force)?;
-            eprintln!("Wrote {}", out.display());
+            let done = radlock::ops::decrypt(&input, output.as_deref(), &creds, force)?;
+            eprintln!("Wrote {}", done.output.display());
+            if done.repaired_chunks > 0 {
+                eprintln!(
+                    "Repaired {} damaged block(s) using the file's recovery data.",
+                    done.repaired_chunks
+                );
+            }
+            if done.used_header_copy {
+                eprintln!("The file's header was damaged; its backup copy was used.");
+            }
+            if done.was_repaired() {
+                eprintln!("Consider encrypting it again onto healthy storage.");
+            }
         }
         Command::ChangePassword {
             input,

@@ -67,6 +67,9 @@ Argon2id).
   you if any files are still open in another program first.
 - **Optional keyfile.** Pair the password with any file (a photo, a document, a file
   on a USB stick) so that both are needed to decrypt: two-factor file encryption.
+- **Optional recovery data.** About 6% extra lets Radlock repair small damage, like a
+  few bad sectors on a USB stick or an old disc, and keeps a backup copy of the file's
+  header. Repaired data is checked exactly like undamaged data.
 - **Instant password changes.** Changing a password (or adding or removing a keyfile)
   rewrites only the file's small header, so it takes a moment even for a 20 GB file.
 - **Optional "delete original".** The original is removed only after the encrypted
@@ -241,6 +244,7 @@ the computer crashes halfway, the old password keeps working.
 | Overwrite output if it already exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
 | Delete the original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
 | Also require a keyfile | Decrypting will need this exact file as well as the password. See [Keyfiles](#keyfiles). |
+| Add recovery data | About 6% larger; small damage can be repaired when decrypting. See [Recovery data](#recovery-data). |
 | Change this file's password… | (Decrypt window) Change the password or keyfile without re-encrypting. |
 
 Keyboard: **Enter** moves to the next field or submits; **Esc** cancels.
@@ -252,7 +256,7 @@ prompt (it never accepts the password as an argument, which would leak it into y
 shell history).
 
 ```text
-radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original] [--keyfile <file>]
+radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original] [--keyfile <file>] [--recovery]
 radlock decrypt <file.radlock>       [-o <output>] [--force] [--keyfile <file>]
 radlock change-password <file.radlock> [--keyfile <current>] [--new-keyfile <file> | --remove-keyfile]
 radlock install-menu             # Windows: add Explorer integration
@@ -285,6 +289,7 @@ radlock change-password taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
 | `-f`, `--force` | Overwrite an existing output file. |
 | `--delete-original` | Delete the original after the encrypted copy is written and verified. |
 | `--keyfile` | Also require this file (encrypt), or supply it (decrypt / change-password). |
+| `--recovery` | Add recovery data when encrypting (about 6% larger). |
 | `--new-keyfile`, `--remove-keyfile` | `change-password` only: switch to a different keyfile, or stop using one. |
 
 Run `radlock --help` or `radlock <command> --help` for details.
@@ -350,7 +355,7 @@ the same file (a recovery key, say) without changing the format.
 |--------|------|-------|-------|
 | 0 | 4 | Magic | `RDLK` |
 | 4 | 1 | Format version | `2` |
-| 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32 |
+| 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32; `2` = the same plus [recovery data](#recovery-data) |
 | 6 | 1 | Payload kind | `0` = single file, `1` = tar archive of a folder |
 | 7 | 1 | Reserved | must be `0` |
 | 8 | 4 | Chunk size (plaintext bytes) | u32 |
@@ -408,8 +413,41 @@ CPU):
 | Parallelism | 1 – 64 |
 | Chunk size | 1 KiB – 16 MiB |
 | Key slots | 1 – 8 |
+| Chunk size with recovery data | must be even |
 
 Defaults when encrypting: 64 MiB memory, 3 iterations, 4 lanes, 64 KiB chunks.
+
+#### Recovery data
+
+Files with algorithm ID `2` add Reed-Solomon parity and a copy of the header:
+
+```text
+[header][group][group]...[last group][header copy][u32 header length]["RDLKCOPY"]
+group = up to 64 data chunks, then 4 parity shards
+```
+
+- **Shards:** every shard is `chunk_size + 16` bytes. Parity is computed over the
+  *encrypted* chunks with `reed-solomon-simd`, so it reveals nothing about the contents.
+- **Padding:** parity is always computed as if a group had 64 chunks. The final chunk is
+  zero-padded, and a short last group is completed with all-zero shards. None of that
+  padding is stored.
+- **Repairing:** damage identifies itself, because each chunk has its own
+  authentication tag. An unreadable or failing chunk becomes a known "missing" shard,
+  and up to 4 missing shards per group (data or parity) are rebuilt.
+  - A rebuilt chunk must still authenticate at its own position, so a repair can never
+    produce wrong data.
+  - Parity shards carry no tag, so combinations of the available parity are tried until
+    the rebuilt chunks authenticate.
+- **Header copy:** if the header at the start can't be read or unlocked, the copy at the
+  end is used. The copy's position comes from the header length, or from the length
+  stored before the `RDLKCOPY` marker when the first header is unreadable. A password
+  change rewrites both copies.
+- **Limits:** about 6.3% extra size. It covers 4 bad chunks per 4 MB of data; more
+  damage than that in one group can't be repaired. Truncation, appended data and
+  reordered groups are still detected.
+
+Radlock 0.3 reports "unsupported algorithm id 2" for these files rather than misreading
+them.
 
 #### Version 1 (read-only)
 

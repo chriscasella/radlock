@@ -23,6 +23,15 @@ fn opts() -> EncryptOptions {
         },
         chunk_size: CHUNK,
         force: false,
+        recovery: false,
+    }
+}
+
+/// `opts()` with recovery data.
+fn ropts() -> EncryptOptions {
+    EncryptOptions {
+        recovery: true,
+        ..opts()
     }
 }
 
@@ -818,5 +827,260 @@ mod hostile_archives {
             other => panic!("expected FolderHasLinks, got {other:?}"),
         }
         assert!(!dir.path().join("docs.radlock").exists());
+    }
+}
+
+mod recovery_data {
+    use super::*;
+    use radlock::header::COPY_FOOTER_LEN;
+    use radlock::ops::decrypt;
+    use radlock::recovery::{DATA_PER_GROUP, PARITY_PER_GROUP};
+
+    const SHARD: usize = CHUNK as usize + TAG_LEN;
+    const GROUP: usize = (DATA_PER_GROUP + PARITY_PER_GROUP) * SHARD;
+
+    /// Byte offset of data chunk `i` (all groups before it are full).
+    fn chunk_at(i: usize) -> usize {
+        HEADER_LEN + (i / DATA_PER_GROUP) * GROUP + (i % DATA_PER_GROUP) * SHARD
+    }
+
+    /// Byte offset of parity shard `p` of full group `g`.
+    fn parity_at(g: usize, p: usize) -> usize {
+        HEADER_LEN + g * GROUP + DATA_PER_GROUP * SHARD + p * SHARD
+    }
+
+    fn encrypted_r(len: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(len)).unwrap();
+        let enc = encrypt_path(&plain, None, &pw(), &ropts()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        (dir, enc)
+    }
+
+    fn flip(path: &Path, positions: &[usize]) {
+        let mut b = fs::read(path).unwrap();
+        for &p in positions {
+            b[p] ^= 0x5a;
+        }
+        fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn roundtrips_every_shape_and_reports_no_repairs() {
+        let c = CHUNK as usize;
+        for len in [0, 1, c - 1, c, 64 * c, 64 * c + 1, 65 * c, 200 * c + 7] {
+            let (dir, enc) = encrypted_r(len);
+            assert!(radlock::inspect(&enc).unwrap().recovery);
+            let out = dir.path().join("out.bin");
+            let d = decrypt(&enc, Some(&out), &pw(), false).unwrap();
+            assert_eq!(fs::read(&out).unwrap(), data(len), "len {len}");
+            assert!(!d.was_repaired(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn overhead_is_about_six_percent() {
+        let len = 640 * CHUNK as usize; // 10 full groups
+        let (_d, enc) = encrypted_r(len);
+        let size = fs::metadata(&enc).unwrap().len() as f64;
+        let overhead = size / len as f64 - 1.0;
+        assert!((0.06..0.09).contains(&overhead), "overhead {overhead}");
+    }
+
+    #[test]
+    fn repairs_up_to_four_damaged_chunks_per_group() {
+        let len = 150 * CHUNK as usize + 300; // groups of 64, 64, 23 chunks
+        let (dir, enc) = encrypted_r(len);
+        let last_chunk = 150;
+        flip(
+            &enc,
+            &[
+                chunk_at(0) + 5,            // group 0: first chunk
+                chunk_at(63) + 900,         // group 0: last chunk
+                parity_at(0, 2) + 7,        // group 0: a parity shard (not counted)
+                chunk_at(64) + 1,           // group 1: four chunks
+                chunk_at(70) + 1,
+                chunk_at(99) + 1000,
+                chunk_at(127) + 3,
+                chunk_at(last_chunk) + 10,  // group 2: the short final chunk
+            ],
+        );
+        let out = dir.path().join("out.bin");
+        let d = decrypt(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data(len));
+        assert_eq!(d.repaired_chunks, 7);
+        assert!(!d.used_header_copy);
+    }
+
+    #[test]
+    fn five_damaged_chunks_in_one_group_is_too_many() {
+        let (dir, enc) = encrypted_r(100 * CHUNK as usize);
+        flip(&enc, &[chunk_at(1), chunk_at(2), chunk_at(3), chunk_at(4), chunk_at(5)]);
+        let out = dir.path().join("out.bin");
+        assert!(matches!(decrypt(&enc, Some(&out), &pw(), false), Err(Error::Unrepairable)));
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn damage_in_data_and_parity_counts_together() {
+        // 3 data + 2 parity = 5 lost shards in one group: not repairable.
+        let (dir, enc) = encrypted_r(100 * CHUNK as usize);
+        flip(&enc, &[chunk_at(1), chunk_at(2), chunk_at(3), parity_at(0, 0), parity_at(0, 3)]);
+        let out = dir.path().join("out.bin");
+        assert!(matches!(decrypt(&enc, Some(&out), &pw(), false), Err(Error::Unrepairable)));
+    }
+
+    #[test]
+    fn damaged_header_falls_back_to_the_copy() {
+        // Wiped header start, and separately a damaged key slot.
+        for wipe in [0..HEADER_LEN, 32 + 60..32 + 70] {
+            let (dir, enc) = encrypted_r(3000);
+            let mut b = fs::read(&enc).unwrap();
+            for x in &mut b[wipe.clone()] {
+                *x = 0;
+            }
+            fs::write(&enc, b).unwrap();
+            let out = dir.path().join("out.bin");
+            let d = decrypt(&enc, Some(&out), &pw(), false).unwrap();
+            assert_eq!(fs::read(&out).unwrap(), data(3000), "{wipe:?}");
+            assert!(d.used_header_copy, "{wipe:?}");
+            // A wrong password is still just a wrong password.
+            assert!(decrypt(&enc, Some(&dir.path().join("x")), &Credentials::password(b"no"), false)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn both_headers_damaged_fails_cleanly() {
+        let (dir, enc) = encrypted_r(3000);
+        let mut b = fs::read(&enc).unwrap();
+        let n = b.len();
+        for x in b[..HEADER_LEN].iter_mut() {
+            *x = 0;
+        }
+        for x in b[n - COPY_FOOTER_LEN - HEADER_LEN..n - COPY_FOOTER_LEN].iter_mut() {
+            *x = 0;
+        }
+        fs::write(&enc, b).unwrap();
+        let out = dir.path().join("out.bin");
+        assert!(decrypt(&enc, Some(&out), &pw(), false).is_err());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn truncation_appending_and_group_swaps_are_still_detected() {
+        let len = 130 * CHUNK as usize;
+        let (dir, enc) = encrypted_r(len);
+        let original = fs::read(&enc).unwrap();
+        let out = dir.path().join("out.bin");
+        let fails = |bytes: &[u8]| {
+            fs::write(&enc, bytes).unwrap();
+            let r = decrypt(&enc, Some(&out), &pw(), false);
+            assert!(!out.exists());
+            r.is_err()
+        };
+        assert!(fails(&original[..original.len() - 100]), "truncated tail");
+        assert!(fails(&original[..original.len() - GROUP]), "dropped a group");
+        let mut longer = original.clone();
+        longer.extend_from_slice(&[7u8; 2000]);
+        assert!(fails(&longer), "appended data");
+        let mut swapped = original.clone();
+        let (g0, g1) = (HEADER_LEN, HEADER_LEN + GROUP);
+        let a = original[g0..g0 + GROUP].to_vec();
+        let b = original[g1..g1 + GROUP].to_vec();
+        swapped[g0..g0 + GROUP].copy_from_slice(&b);
+        swapped[g1..g1 + GROUP].copy_from_slice(&a);
+        assert!(fails(&swapped), "swapped groups");
+    }
+
+    #[test]
+    fn folders_are_repaired_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        fs::create_dir_all(src.join("n")).unwrap();
+        fs::write(src.join("n/big.bin"), data(90_000)).unwrap();
+        let enc = encrypt_path(&src, None, &pw(), &ropts()).unwrap();
+        flip(&enc, &[chunk_at(10) + 4, chunk_at(40) + 4]);
+        let out = dir.path().join("restored");
+        let d = decrypt(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(out.join("n/big.bin")).unwrap(), data(90_000));
+        assert_eq!(d.repaired_chunks, 2);
+    }
+
+    #[test]
+    fn password_change_updates_both_header_copies() {
+        let (dir, enc) = encrypted_r(5000);
+        let new = Credentials::password(b"new password");
+        radlock::change_credentials(&enc, &pw(), &new).unwrap();
+        // Wipe the start: only the (rewritten) copy remains, and it has the new password.
+        let mut b = fs::read(&enc).unwrap();
+        for x in &mut b[..HEADER_LEN] {
+            *x = 0;
+        }
+        fs::write(&enc, b).unwrap();
+        let out = dir.path().join("out.bin");
+        assert!(decrypt(&enc, Some(&out), &pw(), false).is_err());
+        let d = decrypt(&enc, Some(&out), &new, false).unwrap();
+        assert!(d.used_header_copy);
+        assert_eq!(fs::read(&out).unwrap(), data(5000));
+    }
+
+    #[test]
+    fn password_change_heals_a_damaged_header() {
+        let (dir, enc) = encrypted_r(5000);
+        flip(&enc, &[40, 100]); // damage the key slot at the start
+        let new = Credentials::password(b"new password");
+        radlock::change_credentials(&enc, &pw(), &new).unwrap();
+        let d = decrypt(&enc, Some(&dir.path().join("o")), &new, false).unwrap();
+        assert!(!d.used_header_copy, "the start header should be rewritten intact");
+    }
+
+    #[test]
+    fn interrupted_password_change_restores_both_copies() {
+        let (dir, enc) = encrypted_r(5000);
+        let original = fs::read(&enc).unwrap();
+        let header = original[..HEADER_LEN].to_vec();
+        fs::write(dir.path().join("a.bin.radlock-rekey"), &header).unwrap();
+        // Simulate a crash after both copies were half-written.
+        let mut torn = original.clone();
+        let n = torn.len();
+        for x in torn[HEADER_LEN - 30..HEADER_LEN].iter_mut() {
+            *x = 0;
+        }
+        for x in torn[n - COPY_FOOTER_LEN - 30..n - COPY_FOOTER_LEN].iter_mut() {
+            *x = 0;
+        }
+        fs::write(&enc, torn).unwrap();
+        decrypt(&enc, Some(&dir.path().join("o")), &pw(), false).unwrap();
+        assert_eq!(fs::read(&enc).unwrap(), original);
+    }
+
+    /// Slow: 1 GB with production settings. Run with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn large_file_timing_with_and_without_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("big.bin");
+        fs::write(&plain, data(1024 * 1024 * 1024)).unwrap();
+        for recovery in [false, true] {
+            let opts = EncryptOptions {
+                recovery,
+                ..EncryptOptions::default()
+            };
+            let enc = dir.path().join(format!("big-{recovery}.radlock"));
+            let t = std::time::Instant::now();
+            encrypt_path(&plain, Some(&enc), &pw(), &opts).unwrap();
+            let e = t.elapsed();
+            let t = std::time::Instant::now();
+            let out = dir.path().join(format!("out-{recovery}"));
+            decrypt(&enc, Some(&out), &pw(), false).unwrap();
+            eprintln!(
+                "1 GB recovery={recovery}: encrypt {e:?}, decrypt {:?}, size {} MB",
+                t.elapsed(),
+                fs::metadata(&enc).unwrap().len() / 1_000_000
+            );
+            fs::remove_file(out).unwrap();
+        }
     }
 }

@@ -2,8 +2,11 @@
 
 use crate::archive;
 use crate::error::{Error, Result};
-use crate::header::{read_header, AnyHeader, Header, KdfParams, PayloadKind};
-use crate::keys::{self, Credentials};
+use crate::header::{
+    read_header, AnyHeader, Header, KdfParams, PayloadKind, COPY_FOOTER_LEN, COPY_MAGIC,
+};
+use crate::keys::{self, Credentials, Key};
+use crate::recovery::{read_exact_at, ParityWriter, RecoveringReader};
 use crate::stream::{DecryptReader, EncryptWriter};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -20,6 +23,9 @@ pub struct EncryptOptions {
     pub kdf: KdfParams,
     pub chunk_size: u32,
     pub force: bool,
+    /// Add recovery data (about 6% larger; repairs small damage) and a copy of the
+    /// header at the end. See `recovery`.
+    pub recovery: bool,
 }
 
 impl Default for EncryptOptions {
@@ -28,6 +34,7 @@ impl Default for EncryptOptions {
             kdf: KdfParams::default(),
             chunk_size: DEFAULT_CHUNK_SIZE,
             force: false,
+            recovery: false,
         }
     }
 }
@@ -94,6 +101,9 @@ pub fn encrypt_path(
 
     // Envelope encryption: a random data key encrypts the body; the slot wraps it.
     let mut header = Header::new(kind, opts.chunk_size)?;
+    if opts.recovery {
+        header = header.with_recovery()?;
+    }
     let fixed = header.fixed_bytes();
     let data_key = keys::new_data_key()?;
     header
@@ -104,21 +114,26 @@ pub fn encrypt_path(
         .prefix(".radlock-")
         .suffix(".tmp")
         .tempfile_in(out_dir)?;
+    let header_bytes = header.to_bytes();
     let mut sink = BufWriter::new(tmp.as_file());
-    sink.write_all(&header.to_bytes())?;
-    let mut writer =
-        EncryptWriter::new(sink, &data_key, &header.nonce_prefix, &fixed, header.chunk_size);
-    drop(data_key);
-
-    match kind {
-        PayloadKind::File => {
-            let mut src = BufReader::new(File::open(input)?);
-            io::copy(&mut src, &mut writer)?;
-        }
-        PayloadKind::Folder => archive::pack_folder(&mut writer, input)?,
+    sink.write_all(&header_bytes)?;
+    let (nonce, chunk) = (&header.nonce_prefix, header.chunk_size);
+    if header.recovery {
+        let parity = ParityWriter::new(sink, chunk)?;
+        let writer = EncryptWriter::new(parity, &data_key, nonce, &fixed, chunk);
+        drop(data_key);
+        let mut sink = write_payload(writer, kind, input)?.finish()?;
+        // Copy of the header at the end, then its length and a marker, so a damaged
+        // header can be recovered.
+        sink.write_all(&header_bytes)?;
+        sink.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
+        sink.write_all(COPY_MAGIC)?;
+        sink.flush()?;
+    } else {
+        let writer = EncryptWriter::new(sink, &data_key, nonce, &fixed, chunk);
+        drop(data_key);
+        write_payload(writer, kind, input)?.flush()?;
     }
-    let sink = writer.finish()?;
-    drop(sink);
     tmp.as_file().sync_all()?;
 
     if opts.force {
@@ -133,32 +148,178 @@ pub fn encrypt_path(
     Ok(output)
 }
 
-/// Opens an encrypted file positioned at its body, finishing any interrupted
-/// password change first.
-fn open_encrypted(input: &Path) -> Result<(AnyHeader, BufReader<File>)> {
-    recover_interrupted_rekey(input)?;
-    let mut src = BufReader::new(File::open(input)?);
-    let header = read_header(&mut src)?;
-    Ok((header, src))
+/// Encrypts the file's contents or the folder's archive into `writer`.
+fn write_payload<W: Write>(
+    mut writer: EncryptWriter<W>,
+    kind: PayloadKind,
+    input: &Path,
+) -> Result<W> {
+    match kind {
+        PayloadKind::File => {
+            let mut src = BufReader::new(File::open(input)?);
+            io::copy(&mut src, &mut writer)?;
+        }
+        PayloadKind::Folder => archive::pack_folder(&mut writer, input)?,
+    }
+    Ok(writer.finish()?)
 }
 
-/// Unlocks the body: runs the KDF and returns a verifying reader.
-fn body_reader<R: Read>(
-    header: &AnyHeader,
-    src: R,
-    creds: &Credentials,
-) -> Result<DecryptReader<R>> {
-    let reader = match header {
-        AnyHeader::V1(h, raw) => {
-            let key = creds.v1_key(&h.kdf, &h.salt)?;
-            DecryptReader::new(src, &key, &h.nonce_prefix, raw, h.chunk_size)?
-        }
-        AnyHeader::V2(h) => {
-            let (_, data_key) = keys::unlock(creds, h)?;
-            DecryptReader::new(src, &data_key, &h.nonce_prefix, &h.fixed_bytes(), h.chunk_size)?
+/// An encrypted file with its header read.
+struct Opened {
+    path: PathBuf,
+    header: AnyHeader,
+    /// Files with recovery data: the copy of the header at the end, if readable.
+    copy: Option<Header>,
+    /// The header at the start was unreadable, so `header` is the copy.
+    primary_damaged: bool,
+    file_len: u64,
+    /// Positioned just after the header at the start (unused for recovery files).
+    src: BufReader<File>,
+}
+
+/// Reads the header copy at the end of a file with recovery data. With `len` unknown
+/// (the main header is unreadable), the length stored before the end marker is used.
+fn read_header_copy(file: &File, file_len: u64, len: Option<usize>) -> Option<Header> {
+    let footer_at = file_len.checked_sub(COPY_FOOTER_LEN as u64)?;
+    let len = match len {
+        Some(len) => len,
+        None => {
+            let mut footer = [0u8; COPY_FOOTER_LEN];
+            read_exact_at(file, footer_at, &mut footer).ok()?;
+            if &footer[4..] != COPY_MAGIC {
+                return None;
+            }
+            u32::from_le_bytes(footer[..4].try_into().unwrap()) as usize
         }
     };
-    Ok(reader)
+    let start = footer_at.checked_sub(len as u64)?;
+    let mut buf = vec![0u8; len];
+    read_exact_at(file, start, &mut buf).ok()?;
+    match read_header(&mut buf.as_slice()) {
+        Ok(AnyHeader::V2(h)) if h.recovery && h.encoded_len() == len => Some(h),
+        _ => None,
+    }
+}
+
+/// Opens an encrypted file, finishing any interrupted password change first. For files
+/// with recovery data, also reads the header copy, and falls back to it when the
+/// header at the start is unreadable.
+fn open_encrypted(input: &Path) -> Result<Opened> {
+    recover_interrupted_rekey(input)?;
+    let file = File::open(input)?;
+    let file_len = file.metadata()?.len();
+    let mut src = BufReader::new(file.try_clone()?);
+    let (header, copy, primary_damaged) = match read_header(&mut src) {
+        Ok(AnyHeader::V2(h)) if h.recovery => {
+            let copy = read_header_copy(&file, file_len, Some(h.encoded_len()));
+            (AnyHeader::V2(h), copy, false)
+        }
+        Ok(other) => (other, None, false),
+        Err(e) => match read_header_copy(&file, file_len, None) {
+            Some(copy) => (AnyHeader::V2(copy), None, true),
+            None => return Err(e),
+        },
+    };
+    Ok(Opened {
+        path: input.to_path_buf(),
+        header,
+        copy,
+        primary_damaged,
+        file_len,
+        src,
+    })
+}
+
+/// Unwraps the data key of a v2 header, falling back to the header copy (when it
+/// differs) if the main header won't unlock. Returns the header that worked.
+fn unlock_v2(opened: &Opened, h: &Header, creds: &Credentials) -> Result<(Header, Key, bool)> {
+    match keys::unlock(creds, h) {
+        Ok((_, key)) => Ok((h.clone(), key, opened.primary_damaged)),
+        Err(first) => {
+            if let Some(copy) = opened.copy.as_ref().filter(|c| *c != h) {
+                if let Ok((_, key)) = keys::unlock(creds, copy) {
+                    return Ok((copy.clone(), key, true));
+                }
+            }
+            Err(first)
+        }
+    }
+}
+
+/// A verifying reader over a file's decrypted contents.
+enum Body {
+    Plain(DecryptReader<BufReader<File>>),
+    Recovering(RecoveringReader),
+}
+
+impl Read for Body {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Body::Plain(r) => r.read(buf),
+            Body::Recovering(r) => r.read(buf),
+        }
+    }
+}
+
+impl Body {
+    fn auth_failed(&self) -> bool {
+        match self {
+            Body::Plain(r) => r.auth_failed(),
+            Body::Recovering(r) => r.auth_failed(),
+        }
+    }
+
+    /// The error to report when authentication failed.
+    fn failure(&self) -> Error {
+        match self {
+            Body::Plain(_) => Error::Authentication,
+            Body::Recovering(_) => Error::Unrepairable,
+        }
+    }
+
+    /// Reads to the end and checks everything; returns how many chunks were repaired.
+    fn finish(self) -> Result<usize> {
+        match self {
+            Body::Plain(r) => r.finish().map(|()| 0).map_err(|_| Error::Authentication),
+            Body::Recovering(r) => r.finish().map_err(|_| Error::Unrepairable),
+        }
+    }
+}
+
+/// Unlocks the body: runs the KDF and returns a verifying reader, plus whether the
+/// header copy had to be used.
+fn body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> {
+    match &opened.header {
+        AnyHeader::V1(h, raw) => {
+            let key = creds.v1_key(&h.kdf, &h.salt)?;
+            let r = DecryptReader::new(opened.src, &key, &h.nonce_prefix, raw, h.chunk_size)?;
+            Ok((Body::Plain(r), false))
+        }
+        AnyHeader::V2(h) if !h.recovery => {
+            let (_, key) = keys::unlock(creds, h)?;
+            let fixed = h.fixed_bytes();
+            let r = DecryptReader::new(opened.src, &key, &h.nonce_prefix, &fixed, h.chunk_size)?;
+            Ok((Body::Plain(r), false))
+        }
+        AnyHeader::V2(h) => {
+            let (h, key, used_copy) = unlock_v2(&opened, h, creds)?;
+            let header_len = h.encoded_len() as u64;
+            let body_len = opened
+                .file_len
+                .checked_sub(2 * header_len + COPY_FOOTER_LEN as u64)
+                .ok_or(Error::Unrepairable)?;
+            let r = RecoveringReader::new(
+                File::open(&opened.path)?,
+                header_len,
+                body_len,
+                &key,
+                &h.nonce_prefix,
+                &h.fixed_bytes(),
+                h.chunk_size,
+            )?;
+            Ok((Body::Recovering(r), used_copy))
+        }
+    }
 }
 
 /// What an encrypted file holds and needs, read from its header alone.
@@ -166,14 +327,17 @@ fn body_reader<R: Read>(
 pub struct FileInfo {
     pub kind: PayloadKind,
     pub needs_keyfile: bool,
+    /// The file carries recovery data.
+    pub recovery: bool,
 }
 
 /// Reads `input`'s header (no password needed).
 pub fn inspect(input: &Path) -> Result<FileInfo> {
-    let (header, _) = open_encrypted(input)?;
+    let opened = open_encrypted(input)?;
     Ok(FileInfo {
-        kind: header.kind(),
-        needs_keyfile: header.needs_keyfile(),
+        kind: opened.header.kind(),
+        needs_keyfile: opened.header.needs_keyfile(),
+        recovery: matches!(&opened.header, AnyHeader::V2(h) if h.recovery),
     })
 }
 
@@ -196,6 +360,23 @@ pub fn free_path(path: &Path) -> PathBuf {
         .expect("some numbered name is free")
 }
 
+/// What [`decrypt`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decrypted {
+    pub output: PathBuf,
+    /// Damaged chunks rebuilt from recovery data (0 for an intact file).
+    pub repaired_chunks: usize,
+    /// The header at the start was damaged; the copy at the end was used.
+    pub used_header_copy: bool,
+}
+
+impl Decrypted {
+    /// True if recovery data had to be used.
+    pub fn was_repaired(&self) -> bool {
+        self.repaired_chunks > 0 || self.used_header_copy
+    }
+}
+
 /// Decrypts a `.radlock` file to a file or folder (depending on what was encrypted).
 /// Nothing is written to `output` unless the entire input authenticates.
 pub fn decrypt_path(
@@ -204,12 +385,22 @@ pub fn decrypt_path(
     creds: &Credentials,
     force: bool,
 ) -> Result<PathBuf> {
+    decrypt(input, output, creds, force).map(|d| d.output)
+}
+
+/// Like [`decrypt_path`], and also reports any repairs made with recovery data.
+pub fn decrypt(
+    input: &Path,
+    output: Option<&Path>,
+    creds: &Credentials,
+    force: bool,
+) -> Result<Decrypted> {
     let output = match output {
         Some(o) => o.to_path_buf(),
         None => default_decrypt_output(input)?,
     };
-    let (header, src) = open_encrypted(input)?;
-    let kind = header.kind();
+    let opened = open_encrypted(input)?;
+    let kind = opened.header.kind();
 
     if output.exists() {
         // Never delete an existing folder to make room; that's too destructive.
@@ -218,16 +409,8 @@ pub fn decrypt_path(
         }
     }
 
-    let mut reader = body_reader(&header, src, creds)?;
+    let (mut reader, used_header_copy) = body_reader(opened, creds)?;
     let out_dir = parent_dir(&output);
-
-    let auth_or_io = |reader_failed: bool, e: io::Error| {
-        if reader_failed {
-            Error::Authentication
-        } else {
-            Error::Io(e)
-        }
-    };
 
     match kind {
         PayloadKind::File => {
@@ -238,11 +421,15 @@ pub fn decrypt_path(
             {
                 let mut sink = BufWriter::new(tmp.as_file());
                 if let Err(e) = io::copy(&mut reader, &mut sink) {
-                    return Err(auth_or_io(reader.auth_failed(), e));
+                    return Err(if reader.auth_failed() {
+                        reader.failure()
+                    } else {
+                        Error::Io(e)
+                    });
                 }
                 sink.flush()?;
             }
-            reader.finish().map_err(|_| Error::Authentication)?;
+            let repaired_chunks = reader.finish()?;
             tmp.as_file().sync_all()?;
             if force {
                 tmp.persist(&output).map_err(|e| Error::Io(e.error))?;
@@ -250,6 +437,11 @@ pub fn decrypt_path(
                 tmp.persist_noclobber(&output)
                     .map_err(|e| Error::Io(e.error))?;
             }
+            Ok(Decrypted {
+                output,
+                repaired_chunks,
+                used_header_copy,
+            })
         }
         PayloadKind::Folder => {
             let tmp = tempfile::Builder::new()
@@ -258,26 +450,28 @@ pub fn decrypt_path(
             if let Err(e) = archive::unpack_folder(&mut reader, tmp.path()) {
                 // A failed chunk shows up as a read error mid-archive.
                 return Err(if reader.auth_failed() {
-                    Error::Authentication
+                    reader.failure()
                 } else {
                     e
                 });
             }
-            reader.finish().map_err(|_| Error::Authentication)?;
+            let repaired_chunks = reader.finish()?;
             // After the rename, TempDir's cleanup on drop finds nothing and is a no-op.
             fs::rename(tmp.path(), &output)?;
+            Ok(Decrypted {
+                output,
+                repaired_chunks,
+                used_header_copy,
+            })
         }
     }
-    Ok(output)
 }
 
 /// Checks that `input` decrypts and authenticates completely with `creds`,
 /// without writing anything.
 pub fn verify_path(input: &Path, creds: &Credentials) -> Result<()> {
-    let (header, src) = open_encrypted(input)?;
-    body_reader(&header, src, creds)?
-        .finish()
-        .map_err(|_| Error::Authentication)
+    let (reader, _) = body_reader(open_encrypted(input)?, creds)?;
+    reader.finish().map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -299,9 +493,9 @@ fn rekey_backup_path(path: &Path) -> PathBuf {
 /// backup deleted. If interrupted, the next open restores the backup, so at worst the
 /// old password still works; the file is never left unopenable.
 pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> Result<()> {
-    let (header, _) = open_encrypted(path)?;
-    let mut header = match header {
-        AnyHeader::V2(h) => h,
+    let opened = open_encrypted(path)?;
+    let header = match &opened.header {
+        AnyHeader::V2(h) => h.clone(),
         AnyHeader::V1(..) => {
             return Err(Error::Usage(
                 "this file uses the old (v1) format, which can't change its password; \
@@ -310,6 +504,14 @@ pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> 
             ))
         }
     };
+    // With recovery data, a damaged header is replaced by its intact copy here, and
+    // both are rewritten below.
+    let mut header = if header.recovery {
+        unlock_v2(&opened, &header, old)?.0
+    } else {
+        header
+    };
+    drop(opened);
     let old_bytes = header.to_bytes();
     let (index, data_key) = keys::unlock(old, &header)?;
     let kdf = header.slots[index].kdf;
@@ -324,20 +526,26 @@ pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> 
         b.sync_all()?;
     }
     let written = (|| -> Result<()> {
-        let mut f = fs::OpenOptions::new().write(true).open(path)?;
-        f.write_all(&new_bytes)?;
-        f.sync_all()?;
-        drop(f);
-        // Read back exactly what is on disk now and make sure `new` opens it.
+        write_headers(path, &new_bytes)?;
+        // Read back exactly what is on disk now and make sure `new` opens it (both
+        // copies, for files with recovery data).
         let mut src = BufReader::new(File::open(path)?);
         match read_header(&mut src)? {
-            AnyHeader::V2(h) => keys::unlock(new, &h).map(|_| ()),
-            AnyHeader::V1(..) => Err(Error::InvalidHeader("header changed version")),
+            AnyHeader::V2(h) => keys::unlock(new, &h).map(|_| ())?,
+            AnyHeader::V1(..) => return Err(Error::InvalidHeader("header changed version")),
         }
+        if header.recovery {
+            let file = File::open(path)?;
+            let len = file.metadata()?.len();
+            let copy = read_header_copy(&file, len, Some(new_bytes.len()))
+                .ok_or(Error::InvalidHeader("header copy unreadable"))?;
+            keys::unlock(new, &copy)?;
+        }
+        Ok(())
     })();
     if let Err(e) = written {
         // Put the old header back; keep the backup if even that fails.
-        restore_header(path, &old_bytes)?;
+        write_headers(path, &old_bytes)?;
         let _ = fs::remove_file(&backup);
         return Err(e);
     }
@@ -345,10 +553,24 @@ pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> 
     Ok(())
 }
 
-fn restore_header(path: &Path, header_bytes: &[u8]) -> Result<()> {
+/// Writes a v2 header in place at the start and, for files with recovery data, over
+/// the copy at the end (same length, just before the footer).
+fn write_headers(path: &Path, header_bytes: &[u8]) -> Result<()> {
+    let recovery = matches!(
+        read_header(&mut &header_bytes[..]),
+        Ok(AnyHeader::V2(h)) if h.recovery
+    );
     let mut f = fs::OpenOptions::new().write(true).open(path)?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(header_bytes)?;
+    if recovery {
+        let len = f.metadata()?.len();
+        let copy_at = len
+            .checked_sub((COPY_FOOTER_LEN + header_bytes.len()) as u64)
+            .ok_or(Error::Truncated)?;
+        f.seek(SeekFrom::Start(copy_at))?;
+        f.write_all(header_bytes)?;
+    }
     f.sync_all()?;
     Ok(())
 }
@@ -369,7 +591,7 @@ fn recover_interrupted_rekey(path: &Path) -> Result<()> {
         _ => false,
     };
     if belongs {
-        restore_header(path, &saved)?;
+        write_headers(path, &saved)?;
         fs::remove_file(&backup)?;
     }
     Ok(())

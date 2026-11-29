@@ -29,6 +29,10 @@ pub enum Command {
         /// identical, so keep a backup)
         #[arg(long, value_name = "FILE")]
         keyfile: Option<PathBuf>,
+        /// Add recovery data (about 6% larger) so small damage, like a few bad sectors,
+        /// can be repaired when decrypting
+        #[arg(long)]
+        recovery: bool,
     },
     /// Decrypt a .radlock file back to the original file or folder
     Decrypt {
