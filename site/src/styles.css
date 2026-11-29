@@ -11,9 +11,9 @@
   --warn: #9a5200;
   --yes: #17804f;
   --term: #15141a;
-  --display: "Bricolage Grotesque Variable", "Segoe UI", system-ui, sans-serif;
-  --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
-  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --display: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
+  --sans: "Geist Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, ui-monospace, monospace;
   color-scheme: light dark;
 }
 
@@ -56,12 +56,12 @@ code {
 
 h1, h2, h3 {
   font-family: var(--display);
-  font-weight: 650;
-  line-height: 1.08;
-  letter-spacing: -0.02em;
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
 }
-h2 { font-size: clamp(1.9rem, 3.4vw, 2.6rem); margin: 0 0 1.25rem; }
-h3 { font-size: 1.3rem; margin: 0 0 0.4rem; letter-spacing: -0.01em; }
+h2 { font-size: clamp(1.7rem, 3vw, 2.3rem); margin: 0 0 1.25rem; }
+h3 { font-size: 1.15rem; margin: 0 0 0.4rem; letter-spacing: -0.02em; }
 p { margin: 0 0 1rem; }
 .muted { color: var(--muted); }
 .small { font-size: 0.92rem; }
@@ -78,7 +78,7 @@ p { margin: 0 0 1rem; }
 .top-inner { display: flex; align-items: center; justify-content: space-between; height: 60px; }
 .wordmark {
   display: flex; align-items: center; gap: 9px;
-  font-family: var(--display); font-size: 1.3rem; font-weight: 700; letter-spacing: -0.02em;
+  font-family: var(--display); font-size: 1.12rem; font-weight: 800; letter-spacing: -0.04em;
   color: var(--ink); text-decoration: none;
 }
 .wordmark img { border-radius: 6px; }
@@ -95,7 +95,7 @@ p { margin: 0 0 1rem; }
   padding-top: 72px;
   padding-bottom: 80px;
 }
-.intro h1 { font-size: clamp(2.5rem, 5.2vw, 4rem); margin: 0 0 1.5rem; font-weight: 700; letter-spacing: -0.035em; }
+.intro h1 { font-size: clamp(2.2rem, 4.6vw, 3.5rem); margin: 0 0 1.5rem; font-weight: 800; letter-spacing: -0.04em; }
 .lead { font-size: 1.18rem; }
 .lead-2 { color: var(--muted); }
 .get { margin-top: 2rem; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; }
@@ -141,8 +141,22 @@ p { margin: 0 0 1rem; }
 }
 
 /* Sections */
-.block { padding-bottom: 72px; }
-.block::before { content: ""; display: block; border-top: 1px solid var(--rule); margin-bottom: 72px; }
+/* Divider: a heavy accent segment running into a dotted rule, with the section number below. */
+main { counter-reset: section; }
+.block { padding-bottom: 72px; counter-increment: section; }
+.block::before {
+  content: counter(section, decimal-leading-zero);
+  display: block;
+  margin-bottom: 52px;
+  padding-top: 14px;
+  font: 700 0.8rem var(--mono);
+  letter-spacing: 0.06em;
+  color: var(--link);
+  background:
+    linear-gradient(var(--accent), var(--accent)) 0 0 / 64px 4px no-repeat,
+    repeating-linear-gradient(90deg, color-mix(in srgb, var(--ink) 40%, transparent) 0 2px, transparent 2px 7px)
+      72px 1px / 100% 2px no-repeat;
+}
 
 .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 56px; }
 .split-head h2 { margin-bottom: 1rem; }
@@ -154,7 +168,7 @@ p { margin: 0 0 1rem; }
   row-gap: 28px;
   margin: 0;
 }
-.features dt { font-family: var(--display); font-weight: 650; font-size: 1.12rem; letter-spacing: -0.01em; }
+.features dt { font-family: var(--display); font-weight: 700; font-size: 1rem; letter-spacing: -0.02em; }
 .features dd { margin: 4px 0 0; color: var(--muted); }
 
 /* Usage */
@@ -228,7 +242,7 @@ p { margin: 0 0 1rem; }
   line-height: 1.35;
   display: flex; flex-direction: column; gap: 2px;
 }
-.seg strong { font-family: var(--display); font-size: 0.98rem; font-weight: 650; }
+.seg strong { font-family: var(--display); font-size: 0.9rem; font-weight: 700; }
 .seg span { opacity: 0.8; }
 .seg-head { background: var(--ink); color: var(--paper); }
 .seg-key { background: var(--accent); color: #fff; }
@@ -247,7 +261,7 @@ p { margin: 0 0 1rem; }
 .two div:last-child li::before { content: "✕"; color: var(--warn); }
 
 .specs { width: 100%; border-collapse: collapse; margin-bottom: 1.5rem; font-size: 0.95rem; }
-.specs caption { text-align: left; font-family: var(--display); font-weight: 650; font-size: 1.3rem; letter-spacing: -0.01em; margin-bottom: 10px; }
+.specs caption { text-align: left; font-family: var(--display); font-weight: 700; font-size: 1.15rem; letter-spacing: -0.01em; margin-bottom: 10px; }
 .specs th, .specs td { text-align: left; vertical-align: top; padding: 9px 0; border-top: 1px solid var(--rule); }
 .specs th { font-weight: 600; width: 12rem; padding-right: 20px; }
 .specs td { color: var(--muted); font-family: var(--mono); font-size: 0.85rem; padding-top: 11px; }
