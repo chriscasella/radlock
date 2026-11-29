@@ -8,9 +8,9 @@ import sessionShot from '../../assets/screenshot-decrypted-folder.png'
 import {
   REPO,
   LATEST,
-  rustReasons,
+  README,
+  VERSION,
   features,
-  steps,
   cliExamples,
   protects,
   doesNot,
@@ -18,147 +18,139 @@ import {
   faqs,
 } from './content.js'
 
-const shots = { encrypt: encryptShot, decrypt: decryptShot, session: sessionShot }
-
-function Nav() {
+function Header() {
   return (
-    <header className="nav">
-      <div className="wrap nav-inner">
-        <a href="#top" className="brand">
-          <img src={icon} alt="" width="28" height="28" />
+    <header className="top">
+      <div className="page top-inner">
+        <a href="#" className="wordmark">
+          <img src={icon} alt="" width="24" height="24" />
           Radlock
         </a>
-        <nav className="nav-links">
-          <a href="#features">Features</a>
-          <a href="#how">How it works</a>
+        <nav>
+          <a href="#use">Using it</a>
           <a href="#security">Security</a>
           <a href="#faq">FAQ</a>
-          <a href={REPO} className="nav-gh">GitHub</a>
+          <a href={REPO}>GitHub</a>
         </nav>
       </div>
     </header>
   )
 }
 
-function Hero() {
+function Intro() {
   return (
-    <section className="hero" id="top">
-      <div className="wrap hero-inner">
-        <div className="hero-copy">
-          <p className="eyebrow">Windows 10 &amp; 11 · Free &amp; open source</p>
-          <h1>
-            A padlock for <span className="grad">your files.</span>
-          </h1>
-          <p className="lede">
-            Password-protect files and folders right from Explorer. Right-click to encrypt,
-            double-click to decrypt. Local only: no accounts, no cloud, no telemetry.
-          </p>
-          <div className="cta">
-            <a className="btn btn-primary" href={LATEST}>
-              Download for Windows
-            </a>
-            <a className="btn btn-ghost" href={REPO}>
-              View source
-            </a>
-          </div>
-          <p className="fine">XChaCha20-Poly1305 · Argon2id · Written in Rust · MIT licensed</p>
-        </div>
-        <div className="hero-art">
-          <div className="glow" />
-          <img className="hero-shot" src={encryptShot} alt="The Radlock Encrypt window" />
-          <div className="file-chips">
-            <figure>
-              <img src={fileIcon} alt="" width="56" height="56" />
-              <figcaption>report.pdf.radlock</figcaption>
-            </figure>
-            <figure>
-              <img src={folderIcon} alt="" width="56" height="56" />
-              <figcaption>Photos.radlock</figcaption>
-            </figure>
-          </div>
-        </div>
-      </div>
-    </section>
-  )
-}
-
-function WhyRust() {
-  return (
-    <section className="section band">
-      <div className="wrap">
-        <h2>
-          Why "Radlock"? <span className="muted">Rust + padlock.</span>
-        </h2>
-        <p className="section-lede">
-          Rust isn't just an implementation detail. It's a big part of why Radlock can be
-          trusted with your files.
+    <section className="intro page">
+      <div className="intro-text">
+        <h1>Radlock</h1>
+        <p className="tagline">A padlock for your files.</p>
+        <p>
+          Password-protect files and folders on Windows from the right-click menu. Radlock turns
+          each one into a single <code>.radlock</code> file that only your password opens.
+          Double-click it to get the original back.
         </p>
-        <div className="grid grid-4">
-          {rustReasons.map((r) => (
-            <div className="card" key={r.title}>
-              <h3>{r.title}</h3>
-              <p>{r.body}</p>
-            </div>
-          ))}
-        </div>
+        <p>
+          It runs entirely on your PC. There's no account, no cloud service and nothing sent
+          anywhere.
+        </p>
+        <p className="get">
+          <a className="download" href={LATEST}>Download Radlock {VERSION}</a>
+          <span className="get-meta">
+            Windows 10 and 11, 64-bit · MIT licence ·{' '}
+            <a href={REPO}>source on GitHub</a>
+          </span>
+        </p>
       </div>
+      <figure className="intro-shot">
+        <img src={encryptShot} alt="The Radlock window for encrypting a folder called Photos" />
+        <figcaption>Encrypting a folder from the right-click menu.</figcaption>
+      </figure>
     </section>
   )
 }
 
 function Features() {
   return (
-    <section className="section" id="features">
-      <div className="wrap">
-        <h2>Everything you need, nothing you don't</h2>
-        <div className="grid grid-3">
-          {features.map((f) => (
-            <div className="card feature" key={f.title}>
-              <span className="feature-icon" aria-hidden="true">{f.icon}</span>
-              <h3>{f.title}</h3>
-              <p>{f.body}</p>
-            </div>
-          ))}
-        </div>
-      </div>
+    <section className="page block">
+      <h2>What it does</h2>
+      <dl className="features">
+        {features.map(([term, desc]) => (
+          <div key={term}>
+            <dt>{term}</dt>
+            <dd>{desc}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="aside">
+        Written in Rust, which rules out the memory bugs behind many security holes in C and
+        C++ tools. Passwords and keys are wiped from memory as soon as they're no longer needed.
+      </p>
     </section>
   )
 }
 
-function HowItWorks() {
-  const [active, setActive] = useState(0)
-  const step = steps[active]
+function Usage() {
   return (
-    <section className="section band" id="how">
-      <div className="wrap">
-        <h2>How it works</h2>
-        <div className="how">
-          <ol className="how-steps">
-            {steps.map((s, i) => (
-              <li key={s.title}>
-                <button
-                  className={i === active ? 'how-step active' : 'how-step'}
-                  onClick={() => setActive(i)}
-                  aria-pressed={i === active}
-                >
-                  <span className="how-num">{i + 1}</span>
-                  <span>
-                    <strong>{s.title}</strong>
-                    <span className="how-body">{s.body}</span>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ol>
-          <div className="how-shot">
-            <img key={step.image} src={shots[step.image]} alt={step.alt} />
+    <section className="page block" id="use">
+      <h2>Using it</h2>
+
+      <div className="step solo">
+        <div>
+          <h3><span className="n">1.</span> Encrypt</h3>
+          <p>
+            Right-click a file or folder and choose <b>Encrypt with Radlock</b>. Type a
+            password twice, tick any options and click <b>Encrypt</b>.{' '}
+            <code>report.pdf</code> becomes <code>report.pdf.radlock</code> next to it.
+          </p>
+          <div className="icons">
+            <figure>
+              <img src={fileIcon} alt="" width="48" height="48" />
+              <figcaption>Encrypted file</figcaption>
+            </figure>
+            <figure>
+              <img src={folderIcon} alt="" width="48" height="48" />
+              <figcaption>Encrypted folder</figcaption>
+            </figure>
           </div>
         </div>
-        <p className="callout">
-          ⚠️ <strong>There is no password recovery.</strong> If you forget the password, nobody
-          can recover the data, including you. Use a password manager.
-        </p>
       </div>
+
+      <div className="step">
+        <div>
+          <h3><span className="n">2.</span> Decrypt</h3>
+          <p>
+            Double-click the <code>.radlock</code> file and enter the password (and keyfile, if
+            you used one). The original comes back next to it. If a folder with that name
+            already exists, Radlock uses <code>Photos (2)</code> instead of replacing it.
+          </p>
+        </div>
+        <img className="shot" src={decryptShot} alt="The Radlock window for decrypting a file" />
+      </div>
+
+      <div className="step">
+        <div>
+          <h3><span className="n">3.</span> Lock it again when you're done</h3>
+          <p>
+            A decrypted folder keeps its window open. When you've finished, click{' '}
+            <b>Close and Encrypt</b>. If something like Word still has a file open, Radlock
+            lists it and waits. Otherwise it re-encrypts with the same password, checks the
+            result and deletes the plain folder.
+          </p>
+          <p className="note">
+            Save your work first. Some editors, like Notepad and VS Code, don't keep files
+            open, so Radlock can't see unsaved changes in them.
+          </p>
+        </div>
+        <img
+          className="shot"
+          src={sessionShot}
+          alt="The Radlock window for an unlocked folder, with Close and Encrypt and Open folder buttons"
+        />
+      </div>
+
+      <p className="warning">
+        <b>There's no password recovery.</b> If you forget it, nobody can open the file,
+        including you. Keep it in a password manager.
+      </p>
     </section>
   )
 }
@@ -171,33 +163,20 @@ function Cli() {
       setCopied(true)
       setTimeout(() => setCopied(false), 1500)
     } catch {
-      // Clipboard can be unavailable (e.g. insecure context); the text is still selectable.
+      // Clipboard unavailable (e.g. insecure context); the text is still selectable.
     }
   }
   return (
-    <section className="section" id="cli">
-      <div className="wrap cli">
-        <div>
-          <h2>Prefer the terminal?</h2>
-          <p className="section-lede">
-            The command-line tool does everything the window does, for scripting and power
-            users. It always asks for the password at a hidden prompt and never accepts it as
-            an argument, so it can't leak into your shell history.
-          </p>
-          <p className="muted">
-            Run <code>radlock --help</code> for every option.
-          </p>
-        </div>
-        <div className="code">
-          <div className="code-bar">
-            <span className="dots"><i /><i /><i /></span>
-            <span>PowerShell</span>
-            <button onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
-          </div>
-          <pre>
-            <code>{cliExamples}</code>
-          </pre>
-        </div>
+    <section className="page block">
+      <h2>Command line</h2>
+      <p>
+        <code>radlock.exe</code> does the same things for scripts. It asks for the password at a
+        hidden prompt and never takes it as an argument, so it doesn't end up in your shell
+        history. <code>radlock --help</code> lists every option.
+      </p>
+      <div className="code">
+        <button onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+        <pre><code>{cliExamples}</code></pre>
       </div>
     </section>
   )
@@ -205,113 +184,96 @@ function Cli() {
 
 function Security() {
   return (
-    <section className="section band" id="security">
-      <div className="wrap">
-        <h2>Security, honestly</h2>
-        <div className="grid grid-2">
-          <div className="card">
-            <h3 className="ok">What Radlock protects against</h3>
-            <ul className="list list-ok">
-              {protects.map((p) => <li key={p}>{p}</li>)}
-            </ul>
-          </div>
-          <div className="card">
-            <h3 className="warn">What it does not protect against</h3>
-            <ul className="list list-warn">
-              {doesNot.map((p) => <li key={p}>{p}</li>)}
-            </ul>
-          </div>
+    <section className="page block" id="security">
+      <h2>Security</h2>
+      <div className="two">
+        <div>
+          <h3>Protects against</h3>
+          <ul>{protects.map((p) => <li key={p}>{p}</li>)}</ul>
         </div>
-        <h3 className="sub">Under the hood</h3>
-        <dl className="specs">
-          {internals.map(([k, v]) => (
-            <div key={k}>
-              <dt>{k}</dt>
-              <dd>{v}</dd>
-            </div>
-          ))}
-        </dl>
-        <p className="disclaimer">
-          Radlock is built on well-established, audited Rust cryptography libraries, but Radlock
-          itself has <strong>not</strong> been independently audited. For high-stakes use,
-          consider an established tool such as <a href="https://github.com/FiloSottile/age">age</a>.
-          Always keep backups of anything important. The full file format is documented in
-          the <a href={`${REPO}#file-format`}>README</a>.
-        </p>
+        <div>
+          <h3>Doesn't protect against</h3>
+          <ul>{doesNot.map((p) => <li key={p}>{p}</li>)}</ul>
+        </div>
       </div>
+
+      <table className="specs">
+        <caption>Under the hood</caption>
+        <tbody>
+          {internals.map(([k, v]) => (
+            <tr key={k}>
+              <th scope="row">{k}</th>
+              <td>{v}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <p>
+        Radlock uses well-reviewed libraries, but Radlock itself hasn't had an independent
+        audit. For high-stakes use, consider an established tool such as{' '}
+        <a href="https://github.com/FiloSottile/age">age</a>, and keep backups of anything
+        important. The file format is documented byte by byte in the{' '}
+        <a href={`${REPO}#file-format`}>README</a>.
+      </p>
     </section>
   )
 }
 
 function Faq() {
   return (
-    <section className="section" id="faq">
-      <div className="wrap narrow">
-        <h2>Questions</h2>
-        {faqs.map((f) => (
-          <details key={f.q} className="faq">
-            <summary>{f.q}</summary>
-            <p>{f.a}</p>
-          </details>
-        ))}
-      </div>
+    <section className="page block" id="faq">
+      <h2>FAQ</h2>
+      {faqs.map((f) => (
+        <details key={f.q}>
+          <summary>{f.q}</summary>
+          <p>{f.a}</p>
+        </details>
+      ))}
     </section>
   )
 }
 
 function Install() {
   return (
-    <section className="section install">
-      <div className="wrap narrow center">
-        <img src={icon} alt="" width="72" height="72" />
-        <h2>Lock something up in a minute</h2>
-        <ol className="install-steps">
-          <li>Download <code>radlock-vX.Y.Z-windows-x64.zip</code> from the latest release.</li>
-          <li>Extract it.</li>
-          <li>Double-click <strong>radlock-gui.exe</strong> and click <strong>Install</strong>.</li>
-        </ol>
-        <p className="muted">
-          Installs for your account only. Prefer to build it yourself? Run{' '}
-          <code>cargo build --release</code>, see the{' '}
-          <a href={`${REPO}#build-from-source`}>build guide</a>.
-        </p>
-        <a className="btn btn-primary" href={LATEST}>
-          Get the latest release
-        </a>
-      </div>
+    <section className="page block">
+      <h2>Installing</h2>
+      <ol className="install">
+        <li>
+          Download <code>radlock-v{VERSION}-windows-x64.zip</code> from the{' '}
+          <a href={LATEST}>latest release</a>.
+        </li>
+        <li>Extract it.</li>
+        <li>Run <code>radlock-gui.exe</code> and click <b>Install</b>.</li>
+      </ol>
+      <p>
+        It installs for your user account only. To build it yourself you need Rust 1.85 or
+        newer; see <a href={`${REPO}#build-from-source`}>Build from source</a>. Everything else
+        is in the <a href={README}>README</a>.
+      </p>
     </section>
-  )
-}
-
-function Footer() {
-  return (
-    <footer className="footer">
-      <div className="wrap footer-inner">
-        <span>MIT © 2026 Chris Casella</span>
-        <span>
-          <a href={REPO}>GitHub</a> · <a href={`${REPO}/releases`}>Releases</a> ·{' '}
-          <a href={`${REPO}/issues`}>Issues</a>
-        </span>
-      </div>
-    </footer>
   )
 }
 
 export default function App() {
   return (
     <>
-      <Nav />
+      <Header />
       <main>
-        <Hero />
-        <WhyRust />
+        <Intro />
         <Features />
-        <HowItWorks />
+        <Usage />
         <Cli />
         <Security />
         <Faq />
         <Install />
       </main>
-      <Footer />
+      <footer className="page foot">
+        <span>Radlock {VERSION} · MIT © 2026 Chris Casella</span>
+        <span>
+          <a href={`${REPO}/releases`}>Releases</a> · <a href={`${REPO}/issues`}>Issues</a>
+        </span>
+      </footer>
     </>
   )
 }
