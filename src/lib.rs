@@ -7,6 +7,7 @@ pub mod header;
 pub mod kdf;
 pub mod keys;
 pub mod ops;
+pub mod recovery;
 #[cfg(windows)]
 pub mod shell;
 pub mod stream;
@@ -15,6 +16,7 @@ pub use error::{Error, Result};
 pub use header::{KdfParams, PayloadKind};
 pub use keys::{keyfile_hash, Credentials};
 pub use ops::{
-    change_credentials, decrypt_path, encrypt_and_delete, encrypt_path, find_files_in_use,
-    free_path, inspect, needs_keyfile, relock_folder, verify_path, EncryptOptions, FileInfo,
+    change_credentials, decrypt, decrypt_path, encrypt_items, encrypt_items_and_delete, encrypt_and_delete, encrypt_path, find_files_in_use,
+    free_path, inspect, needs_keyfile, relock_folder, verify_path, Decrypted, EncryptOptions,
+    FileInfo,
 };

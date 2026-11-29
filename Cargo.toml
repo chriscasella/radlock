@@ -26,6 +26,8 @@ include = [
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 blake3 = "1"
+# Recovery data: erasure coding over encrypted chunks (src/recovery.rs).
+reed-solomon-simd = "3.1"
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.32.3", optional = true }

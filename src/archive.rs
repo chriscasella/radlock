@@ -42,6 +42,37 @@ pub fn pack_folder<W: Write>(out: W, folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Packs several files and folders into one tar stream, each at the archive root under
+/// its own name. Same link rules as [`pack_folder`].
+pub fn pack_items<W: Write>(out: W, items: &[PathBuf]) -> Result<()> {
+    let mut links = Vec::new();
+    for item in items {
+        let kind = fs::symlink_metadata(item)?.file_type();
+        if kind.is_symlink() {
+            links.push(item.clone());
+        } else if kind.is_dir() {
+            links.extend(find_links(item)?);
+        }
+    }
+    if !links.is_empty() {
+        return Err(Error::FolderHasLinks(links));
+    }
+    let mut tar = tar::Builder::new(out);
+    tar.follow_symlinks(false);
+    for item in items {
+        let name = item
+            .file_name()
+            .ok_or_else(|| Error::Usage(format!("{} has no name", item.display())))?;
+        if item.is_dir() {
+            tar.append_dir_all(name, item)?;
+        } else {
+            tar.append_path_with_name(item, name)?;
+        }
+    }
+    tar.finish()?;
+    Ok(())
+}
+
 /// Symbolic links and junctions anywhere inside `folder` (not followed).
 pub fn find_links(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut links = Vec::new();

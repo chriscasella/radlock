@@ -57,9 +57,11 @@ const FOLDER_ICON: &str = "radlock-folder.ico";
 
 const GUI_EXE: &str = "radlock-gui.exe";
 const EXT: &str = "radlock";
-/// Same limit Explorer applies to classic verbs: beyond this many items, hide the command
-/// rather than open dozens of password windows.
-const MAX_ITEMS: u32 = 15;
+/// Above this many selected items the command is hidden. One window handles the whole
+/// selection, so this just keeps the command line (and the window's list) sane.
+const MAX_ITEMS: u32 = 100;
+/// Windows' command-line limit is 32,767 characters; leave room for the exe and verb.
+const MAX_COMMAND_LINE: usize = 32_000;
 
 /// Live COM objects plus `LockServer` locks; Explorer may unload the DLL when zero.
 static REFS: AtomicUsize = AtomicUsize::new(0);
@@ -100,6 +102,11 @@ impl Verb {
     /// Whether this command applies to the selection.
     fn applies_to(self, paths: &[PathBuf]) -> bool {
         if paths.is_empty() || paths.len() > MAX_ITEMS as usize {
+            return false;
+        }
+        // Each path is passed quoted, plus a separating space.
+        let line: usize = paths.iter().map(|p| p.as_os_str().len() + 3).sum();
+        if line > MAX_COMMAND_LINE {
             return false;
         }
         match self {
@@ -206,14 +213,12 @@ impl IExplorerCommand_Impl for Command_Impl {
     ) -> windows_core::Result<()> {
         let paths = selection_paths(items.as_ref()).ok_or(E_POINTER)?;
         let gui = dll_dir().ok_or(E_NOTIMPL)?.join(GUI_EXE);
-        for p in paths {
-            // Fire and forget: one password window per item, as with the classic menu.
-            std::process::Command::new(&gui)
-                .arg(self.verb.arg())
-                .arg(&p)
-                .spawn()
-                .map_err(windows_core::Error::from)?;
-        }
+        // One window for the whole selection (it offers per-item or combined handling).
+        std::process::Command::new(&gui)
+            .arg(self.verb.arg())
+            .args(&paths)
+            .spawn()
+            .map_err(windows_core::Error::from)?;
         Ok(())
     }
 

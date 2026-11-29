@@ -9,9 +9,12 @@
 // No console window when launched from Explorer.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[path = "gui/batch.rs"]
+mod batch;
+
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
-    change_credentials, decrypt_path, encrypt_and_delete, encrypt_path, free_path, inspect,
+    change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
     relock_folder, Credentials, EncryptOptions, Error, PayloadKind,
 };
 use std::path::{Path, PathBuf};
@@ -489,12 +492,38 @@ impl Action {
     }
 }
 
-/// The password form (initial screen). A finished job returns the output path and
-/// the credentials it used (kept for an unlocked-folder session).
+/// What a finished form job hands back.
+struct JobDone {
+    output: PathBuf,
+    /// Kept for an unlocked-folder session.
+    creds: Credentials,
+    /// Extra lines for the result screen (e.g. repairs made with recovery data).
+    notes: Vec<String>,
+}
+
+/// The password form (initial screen).
 enum FormStatus {
     Idle,
-    Working(Receiver<Result<(PathBuf, Credentials), Error>>),
+    Working(Receiver<Result<JobDone, Error>>),
     Failed(String),
+}
+
+/// Result-screen lines for a decryption that needed its recovery data.
+fn repair_notes(d: &radlock::ops::Decrypted) -> Vec<String> {
+    let mut notes = Vec::new();
+    if d.repaired_chunks > 0 {
+        notes.push(format!(
+            "Radlock repaired {} damaged part(s) of this file using its recovery data.",
+            d.repaired_chunks
+        ));
+    }
+    if d.used_header_copy {
+        notes.push("The file's header was damaged, so its backup copy was used.".into());
+    }
+    if d.was_repaired() {
+        notes.push("Consider encrypting it again onto healthy storage.".into());
+    }
+    notes
 }
 
 /// Which form the decrypt window shows.
@@ -525,6 +554,10 @@ struct Session {
     enc: PathBuf,
     /// Password and keyfile hash to re-encrypt with; zeroized when dropped.
     creds: Credentials,
+    /// Re-encrypt with recovery data, as the file had it.
+    recovery: bool,
+    /// Shown above the session controls (e.g. the file was repaired when opened).
+    notice: Vec<String>,
     job: Option<Receiver<Result<(), Error>>>,
     error: Option<SessionError>,
     /// The user tried to close the window while the folder is still decrypted.
@@ -561,6 +594,8 @@ struct App {
     decrypts_folder: bool,
     /// Encrypting: the user ticked "Also require a keyfile".
     use_keyfile: bool,
+    /// Encrypting: the user ticked "Add recovery data".
+    recovery: bool,
     keyfile: Option<PathBuf>,
     mode: Mode,
     new_password: Zeroizing<String>,
@@ -592,6 +627,7 @@ impl App {
             keyfile_required,
             decrypts_folder,
             use_keyfile: false,
+            recovery: false,
             keyfile: None,
             mode: Mode::Main,
             new_password: Zeroizing::new(String::new()),
@@ -672,7 +708,11 @@ impl App {
                 let old = credentials(&old_pw, old_kf.as_deref())?;
                 let new = credentials(&new_pw, new_kf.as_deref())?;
                 change_credentials(&target, &old, &new)?;
-                Ok((target, new))
+                Ok(JobDone {
+                    output: target,
+                    creds: new,
+                    notes: Vec::new(),
+                })
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -689,29 +729,38 @@ impl App {
         let overwrite = self.overwrite;
         let delete_original = self.delete_original;
         let decrypts_folder = self.decrypts_folder;
+        let recovery = self.recovery;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
                 let creds = credentials(&password, keyfile.as_deref())?;
-                let out = match action {
+                let (output, notes) = match action {
                     Action::Encrypt => {
                         let opts = EncryptOptions {
                             force: overwrite,
+                            recovery,
                             ..Default::default()
                         };
-                        if delete_original {
-                            encrypt_and_delete(&target, None, &creds, &opts)
+                        let out = if delete_original {
+                            encrypt_and_delete(&target, None, &creds, &opts)?
                         } else {
-                            encrypt_path(&target, None, &creds, &opts)
-                        }
+                            encrypt_path(&target, None, &creds, &opts)?
+                        };
+                        (out, Vec::new())
                     }
                     Action::Decrypt => {
                         let out = radlock::ops::default_decrypt_output(&target)?;
                         let out = if decrypts_folder { free_path(&out) } else { out };
-                        decrypt_path(&target, Some(&out), &creds, overwrite)
+                        let done = radlock::ops::decrypt(&target, Some(&out), &creds, overwrite)?;
+                        let notes = repair_notes(&done);
+                        (done.output, notes)
                     }
-                }?;
-                Ok((out, creds))
+                };
+                Ok(JobDone {
+                    output,
+                    creds,
+                    notes,
+                })
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -730,9 +779,13 @@ impl App {
         let folder = s.folder.clone();
         let enc = s.enc.clone();
         let creds = s.creds.clone();
+        let opts = EncryptOptions {
+            recovery: s.recovery,
+            ..Default::default()
+        };
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let r = relock_folder(&folder, &enc, &creds, &EncryptOptions::default());
+            let r = relock_folder(&folder, &enc, &creds, &opts);
             let _ = tx.send(r);
             ctx2.request_repaint();
         });
@@ -754,29 +807,38 @@ impl App {
                     self.new_confirm.clear();
                 }
                 self.stage = match result {
-                    Ok((out, creds)) if changing => Stage::Finished(Finished {
+                    Ok(JobDone { output, creds, .. }) if changing => Stage::Finished(Finished {
                         title: "Password changed",
-                        output: out,
+                        output,
                         notes: vec![if creds.has_keyfile() {
                             "From now on it needs the new password and the keyfile.".into()
                         } else {
                             "From now on it needs the new password.".into()
                         }],
                     }),
-                    Ok((out, creds)) if self.action == Action::Decrypt && out.is_dir() => {
-                        open_in_explorer(&out);
+                    Ok(JobDone {
+                        output,
+                        creds,
+                        notes,
+                    }) if self.action == Action::Decrypt && output.is_dir() => {
+                        open_in_explorer(&output);
                         Stage::Unlocked(Session {
-                            folder: out,
+                            folder: output,
                             enc: self.target.clone(),
                             creds,
+                            recovery: inspect(&self.target).is_ok_and(|i| i.recovery),
+                            notice: notes,
                             job: None,
                             error: None,
                             confirm_close: false,
                             close_when_done: false,
                         })
                     }
-                    Ok((out, _)) => {
-                        let mut notes = Vec::new();
+                    Ok(JobDone {
+                        output: out,
+                        mut notes,
+                        ..
+                    }) => {
                         if self.action == Action::Encrypt && self.delete_original {
                             notes.push("The original was permanently deleted.".into());
                         }
@@ -947,6 +1009,11 @@ impl App {
                     keyfile_warning(ui);
                     ui.add_space(2.0);
                 }
+                checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
+                    "About 6% larger. Lets Radlock repair small damage, like a few bad \
+                     sectors on a USB stick or disc, and keeps a backup copy of the \
+                     file's header.",
+                );
             }
             if self.decrypts_folder {
                 // Existing folders are never replaced; say where it will go instead.
@@ -1224,6 +1291,15 @@ impl App {
                 .small()
                 .color(palette::TEXT_FAINT),
         );
+        if !s.notice.is_empty() {
+            ui.add_space(4.0);
+            banner(ui, Tone::Warn, 0.0, |ui| {
+                banner_title(ui, Tone::Warn, "This file was damaged and has been repaired");
+                for line in &s.notice {
+                    body_text(ui, line.as_str());
+                }
+            });
+        }
 
         if let Some(err) = &s.error {
             ui.add_space(4.0);
@@ -1380,7 +1456,8 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------------
 
 enum Launch {
-    Run(Action, PathBuf),
+    /// One path: the usual window. Several: one batch window for all of them.
+    Run(Action, Vec<PathBuf>),
     /// Started with no arguments (e.g. double-clicked after download).
     Setup,
     Usage,
@@ -1388,23 +1465,29 @@ enum Launch {
 
 fn parse_args() -> Launch {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let paths = |a: &[std::ffi::OsString]| a.iter().map(PathBuf::from).collect::<Vec<_>>();
     match args.as_slice() {
         [] if cfg!(windows) => Launch::Setup,
-        [verb, path] if verb == "encrypt" => Launch::Run(Action::Encrypt, PathBuf::from(path)),
-        [verb, path] if verb == "decrypt" => Launch::Run(Action::Decrypt, PathBuf::from(path)),
-        // Bare path ("Open with", drag onto the exe): decide by extension.
-        [path] => {
-            let path = PathBuf::from(path);
-            let is_enc = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("radlock"));
+        [verb, rest @ ..] if verb == "encrypt" && !rest.is_empty() => {
+            Launch::Run(Action::Encrypt, paths(rest))
+        }
+        [verb, rest @ ..] if verb == "decrypt" && !rest.is_empty() => {
+            Launch::Run(Action::Decrypt, paths(rest))
+        }
+        // Bare paths ("Open with", drag onto the exe): decrypt if they're all .radlock.
+        [_, ..] => {
+            let all = paths(&args);
+            let all_enc = all.iter().all(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(radlock::ops::EXTENSION))
+            });
             Launch::Run(
-                if is_enc {
+                if all_enc {
                     Action::Decrypt
                 } else {
                     Action::Encrypt
                 },
-                path,
+                all,
             )
         }
         _ => Launch::Usage,
@@ -1415,6 +1498,8 @@ fn main() -> eframe::Result {
     let launch = parse_args();
     // First-frame estimate only; the window then sizes itself to its content.
     let height = match &launch {
+        // Start small: the window grows to fit its content (it never shrinks).
+        Launch::Run(_, paths) if paths.len() > 1 => 300.0,
         Launch::Run(Action::Encrypt, _) => 380.0,
         Launch::Run(Action::Decrypt, _) => 270.0,
         Launch::Setup => 300.0,
@@ -1442,9 +1527,11 @@ fn main() -> eframe::Result {
             apply_theme(&cc.egui_ctx);
             let logo = load_logo(&cc.egui_ctx);
             Ok(match launch {
-                Launch::Run(action, path) => {
+                Launch::Run(action, mut paths) if paths.len() == 1 => {
+                    let path = paths.remove(0);
                     Box::new(App::new(logo, action, path)) as Box<dyn eframe::App>
                 }
+                Launch::Run(action, paths) => Box::new(batch::BatchApp::new(logo, action, paths)),
                 #[cfg(windows)]
                 Launch::Setup => Box::new(Setup::new(logo)),
                 #[cfg(not(windows))]
@@ -1479,7 +1566,7 @@ impl eframe::App for Usage {
                  file, or right-click a file or folder.",
                 );
                 ui.label(
-                    RichText::new("radlock-gui [encrypt|decrypt] <path>")
+                    RichText::new("radlock-gui [encrypt|decrypt] <path>...")
                         .monospace()
                         .color(palette::TEXT_FAINT),
                 );
