@@ -17,6 +17,7 @@ include = [
     "assets/app.ico",
     "assets/app-128.rgba",
     "assets/radlock-file.ico",
+    "assets/radlock-folder.ico",
     "assets/icon.png",
     "README.md",
     "LICENSE",
