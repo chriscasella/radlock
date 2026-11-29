@@ -91,6 +91,7 @@ Radlock/
 │   ├── main.rs     # CLI entry: password prompt, dispatch, error display
 │   ├── bin/gui.rs  # egui password window launched from Explorer (feature `gui`)
 │   ├── shell.rs    # Windows: install/uninstall Explorer menu entries (HKCU)
+│   ├── shell/package.rs # Windows 11 top-level menu: sparse MSIX build/sign/register
 │   ├── cli.rs      # clap definitions
 │   ├── lib.rs      # library root (so tests can call it directly)
 │   ├── header.rs   # header encode / decode / validation
@@ -105,6 +106,7 @@ Radlock/
 │   ├── app-128.rgba    # window title bar / taskbar icon (include_bytes!)
 │   └── preview*.png    # contact sheets for eyeballing the icons
 ├── build.rs            # embeds assets/app.ico into the exes
+├── shell-ext/          # radlock_shell.dll (cdylib): IExplorerCommand handler
 └── tests/
     └── integration.rs
 ```
@@ -150,10 +152,41 @@ radlock uninstall-menu   # removes menu entries and installed exes
   (so "Open with" and drag-onto-exe work).
 - Menu runs `radlock-gui.exe <encrypt|decrypt> "<path>"`, which shows a password
   (and confirm) field, an overwrite checkbox, and the result. Uses default output paths.
-- Windows 11 shows classic entries under "Show more options" / Shift+right-click.
-  Getting into the new top-level menu needs an `IExplorerCommand` COM handler plus a
-  signed sparse MSIX package — possible later, much more work.
-- After rebuilding, rerun `install-menu` to copy the new exes.
+- After rebuilding, rerun `install-menu` to copy the new exes (and DLL).
+
+### Windows 11 top-level menu (sparse package)
+
+Windows 11 shows classic registry verbs only under "Show more options". The top-level
+menu needs an `IExplorerCommand` COM server declared by an MSIX package.
+
+- `shell-ext/` builds `radlock_shell.dll`: two CLSIDs (Encrypt, Decrypt). `GetState`
+  hides Decrypt unless every item is a `.radlock` file, hides Encrypt if every item is
+  one, and hides both for > 15 items or non-filesystem items. `Invoke` runs
+  `radlock-gui.exe <verb> <path>` (next to the DLL) once per item. The manifest's
+  `com:SurrogateServer` means it runs in a `dllhost.exe` surrogate, not Explorer.
+- `src/shell/package.rs` builds a *sparse* package (manifest + logo only,
+  `uap10:AllowExternalContent`, external location = install dir) at install time with
+  in-box APIs: `IAppxPackageWriter` to pack, `CertCreateSelfSignCertificate` + CNG key
+  to make a code-signing cert with subject = manifest Publisher, `SignerSignEx2` with
+  `APPX_SIP_CLIENT_DATA` to sign, then **delete the private key**, then
+  `PackageManager.AddPackageByUriAsync` with `ExternalLocationUri`.
+- **Trust needs admin.** AppX deployment rejects certs trusted only in
+  `CurrentUser\TrustedPeople` (0x800B0109, despite Microsoft's docs). So install runs
+  `certutil -f -addstore TrustedPeople <cer>` elevated (one UAC prompt, Microsoft-signed
+  binary). The cert has no private key left, so trusting it machine-wide adds no risk.
+- Package version = FNV-1a hash of the manifest (`1.0.<hi>.<lo>`). If the registered
+  version matches, install skips packing/signing/prompting and just replaces the DLL
+  (moving a loaded copy to `%TEMP%`; cleaned up on later runs).
+- **Never both menus:** packaged verbs also show in the classic menu, so on success the
+  classic `*`/`Directory`/`.radlock` verbs are removed; on any failure (declined prompt,
+  Windows 10, no DLL) the classic verbs are written and the package is removed.
+  The `.radlock` ProgID / double-click association is always classic.
+- Uninstall removes the package (no admin) and, if a Radlock cert is in
+  `LocalMachine\TrustedPeople`, runs `certutil -delstore TrustedPeople "<CN>"` elevated.
+- Gotcha: `PackageManager` async ops can "complete" with a failed `DeploymentResult`;
+  always check `ExtendedErrorCode`.
+- Alternative if a real code-signing cert is ever available (e.g. Azure Trusted
+  Signing): sign a prebuilt package in CI instead; no prompt at all.
 
 ### Unlocked-folder sessions (GUI)
 
@@ -193,6 +226,7 @@ save your work before clicking.
 14. [x] Custom icons: .radlock files, program, window
 15. [x] Renamed to Radlock (`.radlock`, magic `RDLK`)
 16. [x] Setup window (double-click radlock-gui.exe) + GitHub Actions release workflow
+17. [x] Windows 11 top-level context menu (IExplorerCommand + sparse MSIX package)
 
 ---
 

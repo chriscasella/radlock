@@ -49,7 +49,7 @@ jobs:
           $version = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev-$("${{ github.sha }}".Substring(0, 7))" }
           $name = "radlock-$version-windows-x64"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/radlock-gui.exe, target/release/radlock.exe, LICENSE $name
+          Copy-Item target/release/radlock-gui.exe, target/release/radlock.exe, target/release/radlock_shell.dll, LICENSE $name
           @"
           Radlock $version - a padlock for your files
           ============================================
@@ -58,8 +58,11 @@ jobs:
             1. Double-click radlock-gui.exe
             2. Click Install
 
+          On Windows 11, Windows asks once for approval (a prompt for CertUtil).
+          Approve it to put Radlock on the main right-click menu; if you decline,
+          it is under "Show more options" (or Shift+right-click) instead.
+
           Then right-click any file or folder and choose "Encrypt with Radlock".
-          On Windows 11 it is under "Show more options" (or Shift+right-click).
           Double-click a .radlock file to decrypt it.
 
           To uninstall: double-click radlock-gui.exe again and click Uninstall.
@@ -96,9 +99,12 @@ jobs:
             1. Download **${{ steps.package.outputs.name }}.zip** below and extract it.
             2. Double-click **radlock-gui.exe** and click **Install**.
 
-            Then right-click any file or folder and choose **Encrypt with Radlock**
-            (Windows 11: *Show more options*). Double-click a `.radlock` file to decrypt.
-            Installs for your account only; no administrator rights needed.
+            Then right-click any file or folder and choose **Encrypt with Radlock**.
+            Double-click a `.radlock` file to decrypt. Installs for your account only.
+
+            On Windows 11, approve the one-time **CertUtil** prompt to put Radlock on the
+            main right-click menu (otherwise it's under *Show more options*).
+            [Why?](https://github.com/${{ github.repository }}#troubleshooting--faq)
 
             > **"Windows protected your PC"?** Click **More info** and then **Run anyway**.
             > Radlock isn't code-signed yet, so SmartScreen doesn't recognise it.

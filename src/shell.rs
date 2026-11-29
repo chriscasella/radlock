@@ -1,14 +1,25 @@
 //! Windows Explorer right-click menu integration (per-user, no admin needed).
 //!
-//! Installs both executables to `%LOCALAPPDATA%\Programs\Radlock` and registers:
+//! Installs the executables (and `radlock_shell.dll`, if built) to
+//! `%LOCALAPPDATA%\Programs\Radlock`, then adds the menu entries one of two ways:
+//!
+//! - **Windows 11, DLL present:** a sparse MSIX package (see [`package`]) puts
+//!   "Encrypt with Radlock" on the new top-level menu.
+//! - **Otherwise, or if that fails:** classic registry verbs, which Windows 11 shows
+//!   under "Show more options":
 //!   HKCU\Software\Classes\*\shell\Radlock.Encrypt                      (any file)
 //!   HKCU\Software\Classes\Directory\shell\Radlock.Encrypt              (folders)
 //!   HKCU\Software\Classes\SystemFileAssociations\.radlock\shell\Radlock.Decrypt
+//!
+//! Never both: packaged commands also appear in the classic menu, so having both
+//! would list every entry twice there.
+
+pub mod package;
 
 use crate::error::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
 use winreg::RegKey;
 
 const CLI_EXE: &str = "radlock.exe";
@@ -60,21 +71,98 @@ fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
         _ => false,
     };
     if !same {
+        // fs::copy carries over the source's read-only flag (e.g. from an extracted zip),
+        // which would make the next reinstall fail with "Access is denied".
+        clear_readonly(dst);
         fs::copy(src, dst)?;
+        clear_readonly(dst);
     }
     Ok(())
 }
 
-/// True if the Explorer menu entries are registered for this user.
+fn clear_readonly(p: &Path) {
+    if let Ok(meta) = fs::metadata(p) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)] // Windows: only clears the attribute
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(p, perms);
+        }
+    }
+}
+
+/// Copies `src` over `dst`. If `dst` is locked because the shell DLL is loaded (by a
+/// dllhost.exe surrogate), moves it aside to %TEMP% first; renaming a loaded DLL is allowed.
+fn replace_locked(src: &Path, dst: &Path) -> Result<()> {
+    match copy_if_different(src, dst) {
+        Err(_) if dst.exists() => {
+            move_aside(dst)?;
+            fs::copy(src, dst)?;
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// Deletes DLLs that earlier runs moved aside, once nothing has them loaded any more.
+fn delete_moved_aside() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else { return };
+    let prefix = format!("{}.", package::DLL);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.ends_with(".old") {
+            let _ = fs::remove_file(e.path()); // still loaded: try again next time
+        }
+    }
+}
+
+/// Moves a file that can't be deleted (in use) into %TEMP%, out of the install dir.
+fn move_aside(p: &Path) -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    fs::rename(p, std::env::temp_dir().join(format!("{name}.{nonce}.old")))?;
+    Ok(())
+}
+
+/// Windows 11 is build 22000 and later.
+fn is_windows_11() -> bool {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+        .ok()
+        .and_then(|b| b.parse::<u32>().ok())
+        .is_some_and(|b| b >= 22_000)
+}
+
+/// True if Radlock is registered with Explorer for this user.
 pub fn is_installed() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(ENTRIES[0].key)
+        .open_subkey(PROGID_KEY)
         .is_ok()
 }
 
+/// Which right-click menu `install` set up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Menu {
+    /// Windows 11's top-level menu (sparse package).
+    Modern,
+    /// Classic registry verbs. `fallback_reason` says why the modern menu wasn't
+    /// used, when it was attempted and failed.
+    Classic { fallback_reason: Option<String> },
+}
+
+#[derive(Debug)]
+pub struct Installed {
+    pub dir: PathBuf,
+    pub menu: Menu,
+}
+
 /// Copies the executables found next to the running one (CLI or GUI) into the
-/// install dir and adds the menu entries. Returns the install dir.
-pub fn install() -> Result<PathBuf> {
+/// install dir and adds the menu entries.
+pub fn install() -> Result<Installed> {
     let here = std::env::current_exe()?;
     let src_dir = here.parent().expect("exe has a parent dir");
     let gui_src = src_dir.join(GUI_EXE);
@@ -86,6 +174,7 @@ pub fn install() -> Result<PathBuf> {
         )));
     }
 
+    delete_moved_aside();
     let dir = install_dir()?;
     fs::create_dir_all(&dir)?;
     copy_if_different(&gui_src, &dir.join(GUI_EXE))?;
@@ -94,6 +183,11 @@ pub fn install() -> Result<PathBuf> {
     if cli_src.exists() {
         copy_if_different(&cli_src, &dir.join(CLI_EXE))?;
     }
+    let dll_src = src_dir.join(package::DLL);
+    let have_dll = dll_src.exists();
+    if have_dll {
+        replace_locked(&dll_src, &dir.join(package::DLL))?;
+    }
 
     let icon = dir.join(FILE_ICON);
     fs::write(&icon, FILE_ICON_BYTES)?;
@@ -101,6 +195,30 @@ pub fn install() -> Result<PathBuf> {
     let gui = dir.join(GUI_EXE);
     let gui = gui.to_string_lossy();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    install_association(&hkcu, &gui, &icon)?;
+
+    let menu = if have_dll && is_windows_11() {
+        match package::register(&dir) {
+            Ok(()) => {
+                remove_classic_entries(&hkcu)?;
+                Menu::Modern
+            }
+            Err(reason) => {
+                install_classic_entries(&hkcu, &gui)?;
+                Menu::Classic { fallback_reason: Some(reason) }
+            }
+        }
+    } else {
+        // A previous install may have registered the package; don't list entries twice.
+        let _ = package::unregister(false);
+        install_classic_entries(&hkcu, &gui)?;
+        Menu::Classic { fallback_reason: None }
+    };
+    notify_assoc_changed();
+    Ok(Installed { dir, menu })
+}
+
+fn install_classic_entries(hkcu: &RegKey, gui: &str) -> Result<()> {
     for e in ENTRIES {
         let (key, _) = hkcu.create_subkey(e.key)?;
         key.set_value("", &e.label)?;
@@ -108,9 +226,21 @@ pub fn install() -> Result<PathBuf> {
         let (cmd, _) = key.create_subkey("command")?;
         cmd.set_value("", &format!("\"{gui}\" {} \"%1\"", e.verb))?;
     }
-    install_association(&hkcu, &gui, &icon)?;
-    notify_assoc_changed();
-    Ok(dir)
+    Ok(())
+}
+
+fn remove_classic_entries(hkcu: &RegKey) -> Result<()> {
+    for e in ENTRIES {
+        ignore_missing(hkcu.delete_subkey_all(e.key))?;
+    }
+    // Remove the now-empty `.radlock\shell` and `.radlock` keys we created, if nothing else uses them.
+    for k in [
+        r"Software\Classes\SystemFileAssociations\.radlock\shell",
+        r"Software\Classes\SystemFileAssociations\.radlock",
+    ] {
+        let _ = hkcu.delete_subkey(k); // fails harmlessly if not empty or absent
+    }
+    Ok(())
 }
 
 /// Makes double-clicking a `.radlock` file open the decrypt window.
@@ -203,25 +333,21 @@ fn notify_assoc_changed() {
 /// not be removed (e.g. the CLI exe if it is the one currently running).
 pub fn uninstall() -> Result<Vec<PathBuf>> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for e in ENTRIES {
-        ignore_missing(hkcu.delete_subkey_all(e.key))?;
-    }
+    package::unregister(true).map_err(Error::Usage)?;
+    remove_classic_entries(&hkcu)?;
     uninstall_association(&hkcu)?;
     notify_assoc_changed();
-    // Remove the now-empty `.radlock\shell` and `.radlock` keys we created, if nothing else uses them.
-    for k in [
-        r"Software\Classes\SystemFileAssociations\.radlock\shell",
-        r"Software\Classes\SystemFileAssociations\.radlock",
-    ] {
-        let _ = hkcu.delete_subkey(k); // fails harmlessly if not empty or absent
-    }
 
+    delete_moved_aside();
     let dir = install_dir()?;
     let mut left = Vec::new();
-    for name in [GUI_EXE, FILE_ICON, CLI_EXE] {
+    for name in [GUI_EXE, FILE_ICON, CLI_EXE, package::DLL] {
         let p = dir.join(name);
         if p.exists() && fs::remove_file(&p).is_err() {
-            left.push(p);
+            // Explorer keeps the shell DLL loaded for a while after the package goes.
+            if !(name == package::DLL && move_aside(&p).is_ok()) {
+                left.push(p);
+            }
         }
     }
     if left.is_empty() && dir.exists() {

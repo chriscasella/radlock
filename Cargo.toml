@@ -17,6 +17,7 @@ include = [
     "assets/app.ico",
     "assets/app-128.rgba",
     "assets/radlock-file.ico",
+    "assets/icon.png",
     "README.md",
     "LICENSE",
 ]
@@ -32,6 +33,11 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 zeroize = "1"
+
+[workspace]
+# shell-ext builds radlock_shell.dll, the Windows 11 context menu handler.
+members = ["shell-ext"]
+default-members = [".", "shell-ext"]
 
 [profile.release]
 lto = true
@@ -52,6 +58,22 @@ required-features = ["gui"]
 
 [target."cfg(windows)".dependencies]
 winreg = "0.56.0"
+# Builds, signs and registers the Windows 11 context menu package (src/shell/package.rs).
+windows = { version = "0.61", features = [
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "Management_Deployment",
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.34"
