@@ -33,6 +33,17 @@ radlock encrypt taxes-2025.pdf --keyfile E:\\keys\\photo.jpg --recovery
 # Change the password in place
 radlock change-password taxes-2025.pdf.radlock`
 
+// Schematic of a .radlock file (format version 2); widths are illustrative, not to scale.
+export const fileLayout = [
+  { name: 'Header', detail: '31 B: magic, cipher, nonce', kind: 'head', grow: 1.2 },
+  { name: 'Key slot', detail: '104 B: salt, Argon2id, wrapped key', kind: 'key', grow: 1.6 },
+  { name: 'Chunk 1', detail: '64 KiB + tag', kind: 'chunk', grow: 1.3 },
+  { name: 'Chunk 2', detail: '64 KiB + tag', kind: 'chunk', grow: 1.3 },
+  { name: '…', detail: '', kind: 'gap', grow: 0.5 },
+  { name: 'Last chunk', detail: 'sealed as final', kind: 'chunk', grow: 1.3 },
+  { name: 'Recovery', detail: 'optional: parity per 64 chunks, header copy', kind: 'opt', grow: 1.6 },
+]
+
 export const protects = [
   'Someone getting hold of the file: a lost laptop, a stolen USB stick, a shared cloud folder.',
   'Changes to the file, including truncation and reordered chunks.',
