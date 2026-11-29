@@ -21,8 +21,14 @@ pub enum Error {
     #[error("file is too short to be a Radlock file")]
     Truncated,
 
-    #[error("wrong password or file is corrupted")]
+    #[error("wrong password or keyfile, or the file is corrupted")]
     Authentication,
+
+    #[error("this file needs a keyfile as well as the password")]
+    KeyfileRequired,
+
+    #[error("this file doesn't use a keyfile; try again without one")]
+    KeyfileNotUsed,
 
     #[error("key derivation failed: {0}")]
     Kdf(String),

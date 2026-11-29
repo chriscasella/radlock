@@ -3,14 +3,16 @@
 //!   radlock-gui decrypt <path>
 //!
 //! Decrypting a folder opens an "unlocked" session: the folder stays decrypted until
-//! "Close and Encrypt" re-encrypts it (same password) and removes the plaintext.
+//! "Close and Encrypt" re-encrypts it (same password and keyfile) and removes the
+//! plaintext. The decrypt window can also change a file's password or keyfile.
 
 // No console window when launched from Explorer.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
-    decrypt_path, encrypt_and_delete, encrypt_path, relock_folder, EncryptOptions, Error,
+    change_credentials, decrypt_path, encrypt_and_delete, encrypt_path, needs_keyfile,
+    relock_folder, Credentials, EncryptOptions, Error,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -287,6 +289,73 @@ fn password_field<'t>(text: &'t mut String, hidden: bool, hint: &str) -> egui::T
         .margin(Margin::symmetric(10, 8))
 }
 
+/// Small frameless accent-coloured text button.
+fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).small().color(palette::CYAN)).frame(false))
+}
+
+/// "Show"/"Hide" toggle on a field's label row.
+fn label_with_toggle(ui: &mut Ui, label: &str, shown: &mut bool) {
+    ui.horizontal(|ui| {
+        field_label(ui, label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if link_button(ui, if *shown { "Hide" } else { "Show" }).clicked() {
+                *shown = !*shown;
+            }
+        });
+    });
+}
+
+/// A keyfile chooser: the chosen file's name, Clear, and Browse… (files can also be
+/// dropped onto the window).
+fn keyfile_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) {
+    ui.add_space(2.0);
+    field_label(ui, label);
+    ui.horizontal(|ui| {
+        match path.as_deref() {
+            Some(p) => {
+                ui.label(RichText::new(display_name(p)).strong().color(palette::TEXT))
+                    .on_hover_text(p.display().to_string());
+            }
+            None => {
+                ui.label(
+                    RichText::new("No file chosen. Browse, or drop one here.")
+                        .color(palette::TEXT_FAINT),
+                );
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if secondary_button(ui, true, "Browse\u{2026}").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_title(label).pick_file() {
+                    *path = Some(p);
+                }
+            }
+            if path.is_some() && link_button(ui, "Clear").clicked() {
+                *path = None;
+            }
+        });
+    });
+}
+
+fn keyfile_warning(ui: &mut Ui) {
+    ui.label(
+        RichText::new(
+            "You'll need the password and this exact file to open it. Keep a copy of \
+             the keyfile somewhere safe: if it's lost or edited, the file can't be opened.",
+        )
+        .small()
+        .color(palette::WARN),
+    );
+}
+
+/// Password plus the keyfile at `keyfile`, if any (hashes the keyfile).
+fn credentials(password: &str, keyfile: Option<&Path>) -> Result<Credentials, Error> {
+    match keyfile {
+        Some(k) => Credentials::with_keyfile(password.as_bytes(), k),
+        None => Ok(Credentials::password(password.as_bytes())),
+    }
+}
+
 /// Rough guidance only: length matters most, character variety a little.
 fn password_strength(pw: &str) -> (usize, &'static str, Color32) {
     let len = pw.chars().count();
@@ -396,11 +465,28 @@ impl Action {
     }
 }
 
-/// The password form (initial screen).
+/// The password form (initial screen). A finished job returns the output path and
+/// the credentials it used (kept for an unlocked-folder session).
 enum FormStatus {
     Idle,
-    Working(Receiver<Result<PathBuf, Error>>),
+    Working(Receiver<Result<(PathBuf, Credentials), Error>>),
     Failed(String),
+}
+
+/// Which form the decrypt window shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Main,
+    ChangePassword,
+}
+
+/// What a password change does with the keyfile.
+#[derive(Clone, Copy, PartialEq)]
+enum NewKeyfile {
+    /// Keep the current one (or keep having none).
+    Keep,
+    Remove,
+    Replace,
 }
 
 struct SessionError {
@@ -413,6 +499,8 @@ struct SessionError {
 struct Session {
     folder: PathBuf,
     enc: PathBuf,
+    /// Password and keyfile hash to re-encrypt with; zeroized when dropped.
+    creds: Credentials,
     job: Option<Receiver<Result<(), Error>>>,
     error: Option<SessionError>,
     /// The user tried to close the window while the folder is still decrypted.
@@ -442,6 +530,16 @@ struct App {
     overwrite: bool,
     show_password: bool,
     delete_original: bool,
+    /// Decrypting: the file's header says a keyfile is needed.
+    keyfile_required: bool,
+    /// Encrypting: the user ticked "Also require a keyfile".
+    use_keyfile: bool,
+    keyfile: Option<PathBuf>,
+    mode: Mode,
+    new_password: Zeroizing<String>,
+    new_confirm: Zeroizing<String>,
+    new_keyfile_choice: NewKeyfile,
+    new_keyfile: Option<PathBuf>,
     focus_requested: bool,
     allow_close: bool,
     stage: Stage,
@@ -449,6 +547,9 @@ struct App {
 
 impl App {
     fn new(logo: TextureHandle, action: Action, target: PathBuf) -> Self {
+        // An unreadable header is reported when decrypting; assume no keyfile here.
+        let keyfile_required =
+            action == Action::Decrypt && needs_keyfile(&target).unwrap_or(false);
         Self {
             logo,
             action,
@@ -458,20 +559,82 @@ impl App {
             overwrite: false,
             show_password: false,
             delete_original: false,
+            keyfile_required,
+            use_keyfile: false,
+            keyfile: None,
+            mode: Mode::Main,
+            new_password: Zeroizing::new(String::new()),
+            new_confirm: Zeroizing::new(String::new()),
+            new_keyfile_choice: NewKeyfile::Keep,
+            new_keyfile: None,
             focus_requested: false,
             allow_close: false,
             stage: Stage::Form(FormStatus::Idle),
         }
     }
 
+    /// The keyfile the main form will use, if any.
+    fn wants_keyfile(&self) -> bool {
+        match self.action {
+            Action::Encrypt => self.use_keyfile,
+            Action::Decrypt => self.keyfile_required,
+        }
+    }
+
     fn validation_error(&self) -> Option<&'static str> {
+        if self.mode == Mode::ChangePassword {
+            if self.password.is_empty() {
+                return Some("Enter the current password");
+            }
+            if self.keyfile_required && self.keyfile.is_none() {
+                return Some("Choose the current keyfile");
+            }
+            if self.new_password.is_empty() {
+                return Some("Choose a new password");
+            }
+            if *self.new_password != *self.new_confirm {
+                return Some("New passwords do not match");
+            }
+            if self.new_keyfile_choice == NewKeyfile::Replace && self.new_keyfile.is_none() {
+                return Some("Choose the new keyfile");
+            }
+            return None;
+        }
         if self.password.is_empty() {
             return Some("Enter a password");
         }
         if self.action == Action::Encrypt && *self.password != *self.confirm {
             return Some("Passwords do not match");
         }
+        if self.wants_keyfile() && self.keyfile.is_none() {
+            return Some("Choose a keyfile");
+        }
         None
+    }
+
+    fn start_change_job(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let target = self.target.clone();
+        let old_pw = self.password.clone();
+        let new_pw = self.new_password.clone();
+        let old_kf = self.keyfile_required.then(|| self.keyfile.clone()).flatten();
+        let new_kf = match self.new_keyfile_choice {
+            NewKeyfile::Keep => old_kf.clone(),
+            NewKeyfile::Remove => None,
+            NewKeyfile::Replace => self.new_keyfile.clone(),
+        };
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let old = credentials(&old_pw, old_kf.as_deref())?;
+                let new = credentials(&new_pw, new_kf.as_deref())?;
+                change_credentials(&target, &old, &new)?;
+                Ok((target, new))
+            })();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.stage = Stage::Form(FormStatus::Working(rx));
     }
 
     fn start_form_job(&mut self, ctx: &egui::Context) {
@@ -479,24 +642,29 @@ impl App {
         let action = self.action;
         let target = self.target.clone();
         let password = self.password.clone();
+        let keyfile = self.wants_keyfile().then(|| self.keyfile.clone()).flatten();
         let overwrite = self.overwrite;
         let delete_original = self.delete_original;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = match action {
-                Action::Encrypt => {
-                    let opts = EncryptOptions {
-                        force: overwrite,
-                        ..Default::default()
-                    };
-                    if delete_original {
-                        encrypt_and_delete(&target, None, password.as_bytes(), &opts)
-                    } else {
-                        encrypt_path(&target, None, password.as_bytes(), &opts)
+            let result = (|| {
+                let creds = credentials(&password, keyfile.as_deref())?;
+                let out = match action {
+                    Action::Encrypt => {
+                        let opts = EncryptOptions {
+                            force: overwrite,
+                            ..Default::default()
+                        };
+                        if delete_original {
+                            encrypt_and_delete(&target, None, &creds, &opts)
+                        } else {
+                            encrypt_path(&target, None, &creds, &opts)
+                        }
                     }
-                }
-                Action::Decrypt => decrypt_path(&target, None, password.as_bytes(), overwrite),
-            };
+                    Action::Decrypt => decrypt_path(&target, None, &creds, overwrite),
+                }?;
+                Ok((out, creds))
+            })();
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -513,15 +681,10 @@ impl App {
         let (tx, rx) = channel();
         let folder = s.folder.clone();
         let enc = s.enc.clone();
-        let password = self.password.clone();
+        let creds = s.creds.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let r = relock_folder(
-                &folder,
-                &enc,
-                password.as_bytes(),
-                &EncryptOptions::default(),
-            );
+            let r = relock_folder(&folder, &enc, &creds, &EncryptOptions::default());
             let _ = tx.send(r);
             ctx2.request_repaint();
         });
@@ -535,21 +698,36 @@ impl App {
             Stage::Form(FormStatus::Working(rx)) => {
                 let Ok(result) = rx.try_recv() else { return };
                 self.confirm.clear();
+                let changing = self.mode == Mode::ChangePassword;
+                if result.is_ok() {
+                    // The session (if any) keeps its own copy in `creds`.
+                    self.password.clear();
+                    self.new_password.clear();
+                    self.new_confirm.clear();
+                }
                 self.stage = match result {
-                    Ok(out) if self.action == Action::Decrypt && out.is_dir() => {
+                    Ok((out, creds)) if changing => Stage::Finished(Finished {
+                        title: "Password changed",
+                        output: out,
+                        notes: vec![if creds.has_keyfile() {
+                            "From now on it needs the new password and the keyfile.".into()
+                        } else {
+                            "From now on it needs the new password.".into()
+                        }],
+                    }),
+                    Ok((out, creds)) if self.action == Action::Decrypt && out.is_dir() => {
                         open_in_explorer(&out);
                         Stage::Unlocked(Session {
                             folder: out,
                             enc: self.target.clone(),
+                            creds,
                             job: None,
                             error: None,
                             confirm_close: false,
                             close_when_done: false,
                         })
                     }
-                    Ok(out) => {
-                        // Done: the password is no longer needed.
-                        self.password.clear();
+                    Ok((out, _)) => {
                         let mut notes = Vec::new();
                         if self.action == Action::Encrypt && self.delete_original {
                             notes.push("The original was permanently deleted.".into());
@@ -578,7 +756,6 @@ impl App {
                             notes: vec!["The decrypted folder was removed.".into()],
                         });
                         let close = s.close_when_done;
-                        self.password.clear();
                         self.stage = done;
                         if close {
                             self.allow_close = true;
@@ -653,19 +830,7 @@ impl App {
         let mut submit = false;
 
         ui.add_enabled_ui(!working, |ui| {
-            // Password, with a Show/Hide toggle on the label row.
-            ui.horizontal(|ui| {
-                field_label(ui, "Password");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.show_password { "Hide" } else { "Show" };
-                    let toggle =
-                        egui::Button::new(RichText::new(label).small().color(palette::CYAN))
-                            .frame(false);
-                    if ui.add(toggle).clicked() {
-                        self.show_password = !self.show_password;
-                    }
-                });
-            });
+            label_with_toggle(ui, "Password", &mut self.show_password);
             let hint = match self.action {
                 Action::Encrypt => "Choose a password",
                 Action::Decrypt => "Enter the password",
@@ -709,8 +874,23 @@ impl App {
             }
             submit |= enter;
 
+            if self.action == Action::Decrypt && self.keyfile_required {
+                keyfile_row(ui, "Keyfile (required for this file)", &mut self.keyfile);
+            }
+
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 4.0;
+            if self.action == Action::Encrypt {
+                checkbox(ui, &mut self.use_keyfile, "Also require a keyfile").on_hover_text(
+                    "Any file (a photo, a document, a file on a USB stick). Both the \
+                     password and that exact file will be needed to decrypt.",
+                );
+                if self.use_keyfile {
+                    keyfile_row(ui, "Keyfile", &mut self.keyfile);
+                    keyfile_warning(ui);
+                    ui.add_space(2.0);
+                }
+            }
             checkbox(
                 ui,
                 &mut self.overwrite,
@@ -752,6 +932,15 @@ impl App {
             });
         }
 
+        if self.action == Action::Decrypt && !working {
+            ui.add_space(2.0);
+            if link_button(ui, "Change this file's password\u{2026}").clicked() {
+                self.mode = Mode::ChangePassword;
+                self.focus_requested = false;
+                self.stage = Stage::Form(FormStatus::Idle);
+            }
+        }
+
         let problem = self.validation_error();
         footer(ui, |ui| {
             let go = primary_button(ui, !working && problem.is_none(), verb);
@@ -776,6 +965,140 @@ impl App {
         }
     }
 
+    fn change_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        header(
+            ui,
+            &self.logo,
+            "CHANGE PASSWORD",
+            palette::ACCENT_HOVER,
+            &display_name(&self.target),
+            Some(&self.target),
+        );
+        let working = matches!(self.stage, Stage::Form(FormStatus::Working(_)));
+        let mut submit = false;
+
+        ui.add_enabled_ui(!working, |ui| {
+            label_with_toggle(ui, "Current password", &mut self.show_password);
+            let cur = ui.add(password_field(
+                &mut self.password,
+                !self.show_password,
+                "Enter the current password",
+            ));
+            if !self.focus_requested {
+                cur.request_focus();
+                self.focus_requested = true;
+            }
+            if self.keyfile_required {
+                keyfile_row(ui, "Current keyfile", &mut self.keyfile);
+            }
+
+            ui.add_space(8.0);
+            field_label(ui, "New password");
+            let new = ui.add(password_field(
+                &mut self.new_password,
+                !self.show_password,
+                "Choose a new password",
+            ));
+            if !self.new_password.is_empty() {
+                strength_meter(ui, &self.new_password);
+            }
+            ui.add_space(2.0);
+            field_label(ui, "Confirm new password");
+            let c = ui.add(password_field(
+                &mut self.new_confirm,
+                !self.show_password,
+                "Type it again",
+            ));
+            if new.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                c.request_focus();
+            }
+            submit |= c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !self.new_confirm.is_empty() {
+                let (text, color) = if *self.new_password == *self.new_confirm {
+                    ("\u{2714} Passwords match", palette::SUCCESS)
+                } else {
+                    ("Passwords don't match", palette::DANGER)
+                };
+                ui.label(RichText::new(text).small().color(color));
+            }
+
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if self.keyfile_required {
+                ui.radio_value(&mut self.new_keyfile_choice, NewKeyfile::Keep, "Keep the current keyfile");
+                ui.radio_value(&mut self.new_keyfile_choice, NewKeyfile::Remove, "Stop requiring a keyfile");
+                ui.radio_value(&mut self.new_keyfile_choice, NewKeyfile::Replace, "Use a different keyfile");
+            } else {
+                let mut want = self.new_keyfile_choice == NewKeyfile::Replace;
+                if checkbox(ui, &mut want, "Also require a keyfile").changed() {
+                    self.new_keyfile_choice = if want { NewKeyfile::Replace } else { NewKeyfile::Keep };
+                }
+            }
+            if self.new_keyfile_choice == NewKeyfile::Replace {
+                keyfile_row(ui, "New keyfile", &mut self.new_keyfile);
+                keyfile_warning(ui);
+            }
+            ui.label(
+                RichText::new("Only the file's header is rewritten, so this is quick at any size.")
+                    .small()
+                    .color(palette::TEXT_FAINT),
+            );
+        });
+
+        if let Stage::Form(FormStatus::Failed(msg)) = &self.stage {
+            ui.add_space(4.0);
+            banner(ui, Tone::Danger, 0.0, |ui| {
+                banner_title(ui, Tone::Danger, "Couldn't change the password");
+                body_text(ui, msg.as_str());
+            });
+        }
+
+        let problem = self.validation_error();
+        footer(ui, |ui| {
+            let go = primary_button(ui, !working && problem.is_none(), "Change password");
+            submit |= go.clicked();
+            if secondary_button(ui, !working, "Back").clicked() {
+                self.mode = Mode::Main;
+                self.focus_requested = false;
+                self.stage = Stage::Form(FormStatus::Idle);
+            }
+            if working {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Changing\u{2026}").color(palette::TEXT_DIM));
+                });
+            }
+        });
+
+        if submit && !working && problem.is_none() {
+            self.start_change_job(ctx);
+        }
+    }
+
+    /// A file dropped on the window fills whichever keyfile slot is waiting for one.
+    fn take_dropped_keyfile(&mut self, ctx: &egui::Context) {
+        if !matches!(self.stage, Stage::Form(FormStatus::Idle | FormStatus::Failed(_))) {
+            return;
+        }
+        let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+        else {
+            return;
+        };
+        if path.is_dir() {
+            return;
+        }
+        match self.mode {
+            Mode::Main if self.wants_keyfile() => self.keyfile = Some(path),
+            Mode::ChangePassword if self.keyfile_required && self.keyfile.is_none() => {
+                self.keyfile = Some(path)
+            }
+            Mode::ChangePassword if self.new_keyfile_choice == NewKeyfile::Replace => {
+                self.new_keyfile = Some(path)
+            }
+            _ => {}
+        }
+    }
+
     fn session_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let Stage::Unlocked(s) = &mut self.stage else {
             return;
@@ -796,7 +1119,8 @@ impl App {
             ui,
             format!(
                 "Work with your files, then click Close and Encrypt. Changes are saved back \
-                 to {} with the same password and the decrypted folder is removed.",
+                 to {} with the same password (and keyfile) and the decrypted folder \
+                 is removed.",
                 display_name(&s.enc)
             ),
         );
@@ -935,11 +1259,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
         self.handle_close_request(ctx);
+        self.take_dropped_keyfile(ctx);
 
         egui::CentralPanel::default()
             .frame(page_frame())
             .show(ctx, |ui| {
                 match &self.stage {
+                    Stage::Form(_) if self.mode == Mode::ChangePassword => self.change_ui(ui, ctx),
                     Stage::Form(_) => self.form_ui(ui, ctx),
                     Stage::Unlocked(_) => self.session_ui(ui, ctx),
                     Stage::Finished(done) => self.finished_ui(ui, ctx, done),

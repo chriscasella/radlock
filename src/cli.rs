@@ -25,6 +25,10 @@ pub enum Command {
         /// (normal delete, not a secure wipe; skips the Recycle Bin)
         #[arg(long)]
         delete_original: bool,
+        /// Also require this file to decrypt (any file; it must stay byte-for-byte
+        /// identical, so keep a backup)
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
     },
     /// Decrypt a .radlock file back to the original file or folder
     Decrypt {
@@ -36,6 +40,24 @@ pub enum Command {
         /// Overwrite an existing output file (never replaces an existing folder)
         #[arg(short, long)]
         force: bool,
+        /// Keyfile the file was encrypted with
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+    },
+    /// Change the password (and optionally the keyfile) of a .radlock file. Only the
+    /// header is rewritten, so this is quick even for very large files.
+    ChangePassword {
+        /// Encrypted .radlock file
+        input: PathBuf,
+        /// Keyfile the file currently uses
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+        /// Use this keyfile from now on (replaces the current one, if any)
+        #[arg(long, value_name = "FILE", conflicts_with = "remove_keyfile")]
+        new_keyfile: Option<PathBuf>,
+        /// Stop requiring a keyfile
+        #[arg(long)]
+        remove_keyfile: bool,
     },
     /// Add "Encrypt/Decrypt with Radlock" to the Explorer right-click menu
     #[cfg(windows)]
