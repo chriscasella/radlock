@@ -329,7 +329,7 @@ Run `radlock --help` or `radlock <command> --help` for details.
 | Keyfile | Hashed with BLAKE3 and fed to Argon2id as its secret input, so the password and keyfile are both required and neither can be attacked alone |
 | Header | Every byte is authenticated: the fixed part by every chunk, each key slot by its own wrapping. Parameters are range-checked before use, so a malicious file can't make the app allocate huge amounts of memory. |
 | Randomness | Operating system CSPRNG |
-| Folders | Packed into a tar archive, then encrypted as one stream |
+| Folders | Packed into a tar archive, then encrypted as one stream. Unpacking is strict, because a `.radlock` may come from someone else: only plain files and folders are extracted. Links, devices, `..` or absolute paths, and (on Windows) alternate data streams, reserved names like `CON` or `nul.txt`, and other names Windows treats specially are refused, and nothing is extracted. Folders containing symbolic links or junctions aren't encrypted. |
 | Secrets in memory | Password and key are wiped from memory when no longer needed (best effort) |
 
 ### File format

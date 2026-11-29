@@ -688,3 +688,135 @@ mod existing_folder {
         assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"alpha", "original untouched");
     }
 }
+
+mod hostile_archives {
+    use super::*;
+    use radlock::header::{Header, PayloadKind};
+    use radlock::keys;
+    use radlock::stream::EncryptWriter;
+    use std::io::Write;
+
+    /// One raw tar entry with an arbitrary name (no validation, unlike tar::Builder).
+    fn entry(name: &[u8], kind: u8, link: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut h = tar::Header::new_old();
+        {
+            let old = h.as_old_mut();
+            old.name[..name.len()].copy_from_slice(name);
+            old.linkname[..link.len()].copy_from_slice(link);
+            old.linkflag = [kind];
+        }
+        h.set_mode(0o644);
+        h.set_size(data.len() as u64);
+        h.set_mtime(0);
+        h.set_cksum();
+        let mut out = h.as_bytes().to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+        out
+    }
+
+    fn tar_of(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut t: Vec<u8> = entries.concat();
+        t.extend_from_slice(&[0u8; 1024]);
+        t
+    }
+
+    /// A genuine, correctly encrypted v2 folder file whose archive is `tar_bytes`.
+    fn radlock_with_tar(dir: &Path, tar_bytes: &[u8]) -> std::path::PathBuf {
+        let mut h = Header::new(PayloadKind::Folder, CHUNK).unwrap();
+        let fixed = h.fixed_bytes();
+        let dek = keys::new_data_key().unwrap();
+        h.slots.push(keys::new_slot(&pw(), opts().kdf, &fixed, &dek).unwrap());
+        let mut w = EncryptWriter::new(Vec::new(), &dek, &h.nonce_prefix, &fixed, CHUNK);
+        w.write_all(tar_bytes).unwrap();
+        let mut file = h.to_bytes();
+        file.extend(w.finish().unwrap());
+        let path = dir.join("evil.radlock");
+        fs::write(&path, file).unwrap();
+        path
+    }
+
+    fn assert_refused(name: &[u8], kind: u8, link: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = entry(b"fine.txt", b'0', b"", b"harmless");
+        let bad = entry(name, kind, link, b"payload");
+        let enc = radlock_with_tar(dir.path(), &tar_of(&[ok, bad]));
+        let out = dir.path().join("out");
+        let label = String::from_utf8_lossy(name);
+        match decrypt_path(&enc, Some(&out), &pw(), false) {
+            Err(Error::UnsafeArchive(why)) => eprintln!("refused {label:?}: {why}"),
+            other => panic!("{label:?} (type {}) was not refused: {other:?}", kind as char),
+        }
+        assert!(!out.exists(), "{label:?}: nothing may be extracted");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "evil.radlock")
+            .collect();
+        assert!(leftovers.is_empty(), "{label:?}: leftovers {leftovers:?}");
+        // Nothing escaped next to the temp folder either.
+        assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn a_well_formed_crafted_archive_still_decrypts() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = tar_of(&[
+            entry(b"./", b'5', b"", b""),
+            entry(b"./docs/", b'5', b"", b""),
+            entry(b"./docs/a.txt", b'0', b"", b"alpha"),
+        ]);
+        let enc = radlock_with_tar(dir.path(), &tar);
+        let out = dir.path().join("out");
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(out.join("docs/a.txt")).unwrap(), b"alpha");
+    }
+
+    #[test]
+    fn links_and_special_entries_are_refused() {
+        assert_refused(b"link-out", b'2', b"C:\\Windows");
+        assert_refused(b"link-up", b'2', b"../../secret");
+        assert_refused(b"hard", b'1', b"fine.txt");
+        assert_refused(b"device", b'3', b"");
+        assert_refused(b"pipe", b'6', b"");
+    }
+
+    #[test]
+    fn traversal_and_absolute_paths_are_refused() {
+        assert_refused(b"../escape.txt", b'0', b"");
+        assert_refused(b"sub/../../escape.txt", b'0', b"");
+        assert_refused(b"/escape.txt", b'0', b"");
+        #[cfg(windows)]
+        assert_refused(b"C:/escape.txt", b'0', b"");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_special_names_are_refused() {
+        for name in [
+            &b"fine.txt:hidden"[..], b"CON", b"nul.txt", b"sub/COM1.log", b"LPT1",
+            b"trailing.", b"what?.txt",
+        ] {
+            assert_refused(name, b'0', b"");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folders_with_links_are_not_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        // Creating symlinks needs Developer Mode or admin; skip if not allowed here.
+        if std::os::windows::fs::symlink_file(src.join("a.txt"), src.join("link.txt")).is_err() {
+            eprintln!("skipped: this account can't create symbolic links");
+            return;
+        }
+        match encrypt_path(&src, None, &pw(), &opts()) {
+            Err(Error::FolderHasLinks(links)) => assert_eq!(links, vec![src.join("link.txt")]),
+            other => panic!("expected FolderHasLinks, got {other:?}"),
+        }
+        assert!(!dir.path().join("docs.radlock").exists());
+    }
+}

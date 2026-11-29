@@ -1,6 +1,7 @@
 //! Radlock: local password-based file and folder encryption.
 //! The on-disk format is documented under "File format" in README.md.
 
+pub mod archive;
 pub mod error;
 pub mod header;
 pub mod kdf;

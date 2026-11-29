@@ -816,6 +816,12 @@ impl App {
                                 "Close these files first, then try again:".to_string(),
                                 files,
                             ),
+                            Error::FolderHasLinks(files) => (
+                                "Radlock can't encrypt links (symbolic links or junctions). \
+                                 Remove these, then try again:"
+                                    .to_string(),
+                                files,
+                            ),
                             other => (friendly_error(&other), Vec::new()),
                         };
                         s.error = Some(SessionError {
