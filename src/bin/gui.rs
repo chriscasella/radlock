@@ -15,7 +15,8 @@ mod batch;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
     change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
-    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Verified,
+    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Progress, Stage as JobStage,
+    Verified,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -31,66 +32,118 @@ const KEYFILE_INSIDE_TARGET: &str =
 const WINDOW_ICON: &[u8] = include_bytes!("../../assets/app-128.rgba");
 
 const WINDOW_WIDTH: f32 = 460.0;
-const PAGE_MARGIN: i8 = 22;
+/// Space around the page, except below: the footer band fills that edge.
+const PAGE_MARGIN_X: i8 = 28;
+const PAGE_MARGIN_TOP: i8 = 22;
+const PAGE_MARGIN_BOTTOM: i8 = 16;
 
 // ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
 
+/// The same colours as the website's dark theme.
 mod palette {
     use eframe::egui::Color32;
 
-    pub const BG: Color32 = Color32::from_rgb(0x14, 0x12, 0x1b);
-    pub const SURFACE: Color32 = Color32::from_rgb(0x1d, 0x1a, 0x27);
-    pub const SURFACE_HI: Color32 = Color32::from_rgb(0x27, 0x23, 0x34);
-    pub const SURFACE_HI2: Color32 = Color32::from_rgb(0x31, 0x2c, 0x41);
-    pub const INPUT: Color32 = Color32::from_rgb(0x0e, 0x0c, 0x14);
-    pub const BORDER: Color32 = Color32::from_rgb(0x34, 0x2f, 0x45);
-    pub const TEXT: Color32 = Color32::from_rgb(0xe9, 0xe6, 0xf2);
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(0x9a, 0x94, 0xae);
-    pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x6d, 0x67, 0x80);
+    pub const BG: Color32 = Color32::from_rgb(0x13, 0x12, 0x17);
+    /// The footer band.
+    pub const SURFACE: Color32 = Color32::from_rgb(0x1a, 0x19, 0x20);
+    pub const SURFACE_HI: Color32 = Color32::from_rgb(0x24, 0x22, 0x2b);
+    pub const SURFACE_HI2: Color32 = Color32::from_rgb(0x2c, 0x2a, 0x34);
+    pub const INPUT: Color32 = Color32::from_rgb(0x0d, 0x0c, 0x11);
+    /// Dividers and quiet outlines.
+    pub const BORDER: Color32 = Color32::from_rgb(0x2f, 0x2c, 0x37);
+    /// Outlines of fields and buttons.
+    pub const BORDER_HI: Color32 = Color32::from_rgb(0x4a, 0x46, 0x54);
+    pub const TEXT: Color32 = Color32::from_rgb(0xec, 0xe9, 0xe2);
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(0xa3, 0x9e, 0xaa);
+    pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x8f, 0x8a, 0x98);
 
-    pub const ACCENT: Color32 = Color32::from_rgb(0x8b, 0x5c, 0xf6);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x9d, 0x75, 0xf8);
-    pub const ACCENT_PRESS: Color32 = Color32::from_rgb(0x7a, 0x4a, 0xe6);
-    pub const CYAN: Color32 = Color32::from_rgb(0x22, 0xd3, 0xee);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x6a, 0x4f, 0xe0);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x7b, 0x62, 0xea);
+    pub const ACCENT_PRESS: Color32 = Color32::from_rgb(0x5b, 0x3f, 0xd0);
+    /// Links and the small labels above titles.
+    pub const LINK: Color32 = Color32::from_rgb(0xb5, 0xa4, 0xff);
 
-    pub const SUCCESS: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
-    pub const WARN: Color32 = Color32::from_rgb(0xf5, 0xb0, 0x42);
-    pub const DANGER: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+    pub const SUCCESS: Color32 = Color32::from_rgb(0x5f, 0xd4, 0x9c);
+    pub const WARN: Color32 = Color32::from_rgb(0xf2, 0xb3, 0x66);
+    pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x8f, 0x8f);
+}
+
+/// Geist for text, JetBrains Mono for names, sizes and labels (both SIL OFL 1.1; see
+/// assets/fonts). egui has no font weights, so each weight is its own family.
+mod fonts {
+    use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId};
+    use std::sync::Arc;
+
+    const FACES: [(&str, &[u8]); 5] = [
+        ("geist", include_bytes!("../../assets/fonts/Geist-Regular.ttf")),
+        ("geist-medium", include_bytes!("../../assets/fonts/Geist-Medium.ttf")),
+        ("geist-semibold", include_bytes!("../../assets/fonts/Geist-SemiBold.ttf")),
+        ("mono", include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf")),
+        ("mono-semibold", include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf")),
+    ];
+
+    pub fn install(ctx: &egui::Context) {
+        let mut defs = FontDefinitions::default();
+        // egui's own fonts stay as fallbacks, for symbols like the check mark.
+        let fallback = defs.families[&FontFamily::Proportional].clone();
+        for (name, bytes) in FACES {
+            defs.font_data
+                .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+            let family = match name {
+                "geist" => FontFamily::Proportional,
+                "mono" => FontFamily::Monospace,
+                other => FontFamily::Name(other.into()),
+            };
+            let mut list = vec![name.to_string()];
+            list.extend(fallback.iter().cloned());
+            defs.families.insert(family, list);
+        }
+        ctx.set_fonts(defs);
+    }
+
+    pub fn regular(size: f32) -> FontId {
+        FontId::proportional(size)
+    }
+
+    pub fn medium(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name("geist-medium".into()))
+    }
+
+    pub fn semibold(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name("geist-semibold".into()))
+    }
+
+    pub fn mono(size: f32) -> FontId {
+        FontId::monospace(size)
+    }
+
+    pub fn mono_semibold(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name("mono-semibold".into()))
+    }
 }
 
 fn apply_theme(ctx: &egui::Context) {
-    use egui::{FontFamily, FontId, TextStyle};
+    use egui::TextStyle;
     use palette::*;
 
+    fonts::install(ctx);
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.text_styles = [
-            (
-                TextStyle::Heading,
-                FontId::new(21.0, FontFamily::Proportional),
-            ),
-            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-            (
-                TextStyle::Button,
-                FontId::new(14.0, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Monospace,
-                FontId::new(12.5, FontFamily::Monospace),
-            ),
+            (TextStyle::Heading, fonts::semibold(22.0)),
+            (TextStyle::Body, fonts::regular(14.0)),
+            (TextStyle::Button, fonts::medium(14.0)),
+            (TextStyle::Small, fonts::regular(12.0)),
+            (TextStyle::Monospace, fonts::mono(12.0)),
         ]
         .into();
 
         let s = &mut style.spacing;
         s.item_spacing = egui::vec2(8.0, 8.0);
-        s.button_padding = egui::vec2(14.0, 7.0);
-        s.interact_size.y = 30.0;
+        s.button_padding = egui::vec2(16.0, 8.0);
+        s.interact_size.y = 32.0;
         s.icon_width = 16.0;
         s.icon_spacing = 8.0;
 
@@ -100,34 +153,32 @@ fn apply_theme(ctx: &egui::Context) {
         v.extreme_bg_color = INPUT;
         v.faint_bg_color = SURFACE;
         v.override_text_color = None;
-        v.hyperlink_color = CYAN;
+        v.hyperlink_color = LINK;
         v.warn_fg_color = WARN;
         v.error_fg_color = DANGER;
         v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
-        v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
-        v.text_cursor.stroke = Stroke::new(2.0_f32, ACCENT_HOVER);
+        // Also the outline of the focused text field.
+        v.selection.stroke = Stroke::new(1.0_f32, ACCENT_HOVER);
+        v.text_cursor.stroke = Stroke::new(2.0_f32, LINK);
 
-        let radius = CornerRadius::same(8);
+        let radius = CornerRadius::same(6);
         let w = &mut v.widgets;
         w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
         w.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
         w.noninteractive.corner_radius = radius;
 
-        for (state, fill, border, text) in [
-            (&mut w.inactive, SURFACE_HI, BORDER, TEXT),
-            (
-                &mut w.hovered,
-                SURFACE_HI2,
-                ACCENT.gamma_multiply(0.7),
-                TEXT,
-            ),
-            (&mut w.active, SURFACE_HI2, ACCENT, TEXT),
-            (&mut w.open, SURFACE_HI2, ACCENT, TEXT),
+        // `weak_bg_fill` fills buttons (clear until hovered, so secondary buttons are
+        // outlines); `bg_fill` fills checkbox and radio boxes.
+        for (state, weak, fill, border) in [
+            (&mut w.inactive, Color32::TRANSPARENT, INPUT, BORDER_HI),
+            (&mut w.hovered, SURFACE_HI, SURFACE_HI, ACCENT_HOVER),
+            (&mut w.active, SURFACE_HI2, SURFACE_HI2, ACCENT_HOVER),
+            (&mut w.open, SURFACE_HI2, SURFACE_HI2, ACCENT_HOVER),
         ] {
+            state.weak_bg_fill = weak;
             state.bg_fill = fill;
-            state.weak_bg_fill = fill;
             state.bg_stroke = Stroke::new(1.0_f32, border);
-            state.fg_stroke = Stroke::new(1.5_f32, text);
+            state.fg_stroke = Stroke::new(1.5_f32, TEXT);
             state.corner_radius = radius;
             state.expansion = 0.0;
         }
@@ -162,76 +213,146 @@ impl Tone {
 
 /// Page frame for the central panel.
 fn page_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(palette::BG)
-        .inner_margin(Margin::same(PAGE_MARGIN))
+    egui::Frame::new().fill(palette::BG).inner_margin(Margin {
+        left: PAGE_MARGIN_X,
+        right: PAGE_MARGIN_X,
+        top: PAGE_MARGIN_TOP,
+        bottom: PAGE_MARGIN_BOTTOM,
+    })
 }
 
-/// Logo, a small coloured kicker ("ENCRYPT"), a title and an optional path line.
+/// A small label in capitals ("ENCRYPT FILE"), a title, an optional detail line in
+/// monospace (a size, a folder), then the divider. Hovering the title shows `path`.
 fn header(
     ui: &mut Ui,
-    logo: &TextureHandle,
+    kicker: &str,
+    tone: Color32,
+    title: &str,
+    detail: Option<&str>,
+    path: Option<&Path>,
+) {
+    header_with(ui, kicker, tone, title, path, |ui| {
+        if let Some(d) = detail {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(d)
+                        .font(fonts::mono(12.0))
+                        .color(palette::TEXT_DIM),
+                )
+                .truncate(),
+            );
+        }
+    });
+}
+
+/// Like [`header`], with small outlined tags under the title instead of a detail line
+/// (a file's size, "compressed", "recovery data").
+fn header_tags(
+    ui: &mut Ui,
+    kicker: &str,
+    tone: Color32,
+    title: &str,
+    tags: &[String],
+    path: Option<&Path>,
+) {
+    header_with(ui, kicker, tone, title, path, |ui| {
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for tag in tags {
+                egui::Frame::new()
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER_HI))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(tag)
+                                .font(fonts::mono(11.0))
+                                .color(palette::TEXT_DIM),
+                        );
+                    });
+            }
+        });
+    });
+}
+
+fn header_with(
+    ui: &mut Ui,
     kicker: &str,
     tone: Color32,
     title: &str,
     path: Option<&Path>,
+    below_title: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(46.0, 46.0)));
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new(kicker)
-                    .small()
-                    .strong()
-                    .color(tone)
-                    .extra_letter_spacing(1.2),
-            );
-            ui.add(
-                egui::Label::new(RichText::new(title).heading().strong().color(palette::TEXT))
-                    .truncate(),
-            );
-            if let Some(p) = path {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(p.display().to_string())
-                            .small()
-                            .color(palette::TEXT_FAINT),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(p.display().to_string());
-            }
-        });
-    });
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.label(
+        RichText::new(kicker.to_uppercase())
+            .font(fonts::mono_semibold(11.0))
+            .color(tone)
+            .extra_letter_spacing(1.4),
+    );
+    let t = ui.add(
+        egui::Label::new(RichText::new(title).heading().color(palette::TEXT)).truncate(),
+    );
+    if let Some(p) = path {
+        t.on_hover_text(p.display().to_string());
+    }
+    below_title(ui);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    divider(ui, tone_bar(tone));
 }
 
-/// A tinted, rounded callout. `flash` (0..=1) brightens the fill for attention.
+/// The divider's short bar is the accent colour, or the header's colour when that
+/// says something (green for an unlocked folder or a finished job).
+fn tone_bar(tone: Color32) -> Color32 {
+    if tone == palette::LINK {
+        palette::ACCENT
+    } else {
+        tone
+    }
+}
+
+/// A thin line across the page with a short, thick bar at its start.
+fn divider(ui: &mut Ui, bar: Color32) {
+    ui.add_space(8.0);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, palette::BORDER));
+    p.rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(48.0, 3.0)),
+        0.0,
+        bar,
+    );
+    ui.add_space(10.0);
+}
+
+/// A tinted callout. `flash` (0..=1) brightens the fill for attention.
 fn banner<R>(ui: &mut Ui, tone: Tone, flash: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let c = tone.color();
     egui::Frame::new()
-        .fill(c.gamma_multiply(0.10 + 0.30 * flash))
-        .stroke(Stroke::new(1.0_f32, c.gamma_multiply(0.55)))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(14, 10))
+        .fill(c.gamma_multiply(0.09 + 0.30 * flash))
+        .stroke(Stroke::new(1.0_f32, c.gamma_multiply(0.45)))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
             add_contents(ui)
         })
         .inner
 }
 
 fn banner_title(ui: &mut Ui, tone: Tone, text: impl Into<String>) {
-    ui.label(RichText::new(text).strong().color(tone.color()));
+    ui.label(
+        RichText::new(text)
+            .font(fonts::semibold(14.0))
+            .color(tone.color()),
+    );
 }
 
 fn body_text(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).color(palette::TEXT_DIM));
+    ui.label(RichText::new(text).size(13.0).color(palette::TEXT_DIM));
 }
 
 /// Filled accent button for the main action of a screen.
@@ -244,33 +365,107 @@ fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
             (&mut w.active, palette::ACCENT_PRESS),
         ] {
             state.weak_bg_fill = fill;
-            state.bg_stroke = Stroke::NONE;
+            state.bg_stroke = Stroke::new(1.0_f32, fill);
             state.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
         }
-        let btn = egui::Button::new(RichText::new(text).strong()).min_size(egui::vec2(120.0, 36.0));
+        let btn = egui::Button::new(RichText::new(text).color(Color32::WHITE))
+            .min_size(egui::vec2(110.0, 40.0));
         ui.add_enabled(enabled, btn)
     })
     .inner
 }
 
+/// Outlined button for everything else.
 fn secondary_button(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
     ui.add_enabled(
         enabled,
-        egui::Button::new(text).min_size(egui::vec2(96.0, 36.0)),
+        egui::Button::new(text).min_size(egui::vec2(88.0, 40.0)),
     )
 }
 
-/// Footer row: buttons laid out right to left, so add the primary action first.
+/// The footer band across the bottom of the window. Buttons are laid out right to
+/// left, so add the primary action first.
 fn footer<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(10.0);
-    ui.with_layout(
-        egui::Layout::right_to_left(egui::Align::Center),
-        add_contents,
-    )
-    .inner
+    ui.add_space(12.0);
+    let top = ui.cursor().top();
+    // Painted behind the buttons once their size is known.
+    let painter = ui.painter().with_clip_rect(ui.ctx().screen_rect());
+    let band = painter.add(egui::Shape::Noop);
+    ui.add_space(8.0);
+    let inner = ui
+        .with_layout(
+            egui::Layout::right_to_left(egui::Align::Center),
+            add_contents,
+        )
+        .inner;
+    let screen = ui.ctx().screen_rect();
+    let bottom = screen
+        .bottom()
+        .max(ui.min_rect().bottom() + PAGE_MARGIN_BOTTOM as f32);
+    let rect = egui::Rect::from_x_y_ranges(screen.x_range(), top..=bottom);
+    painter.set(
+        band,
+        egui::Shape::Vec(vec![
+            egui::Shape::rect_filled(rect, 0.0, palette::SURFACE),
+            egui::Shape::hline(rect.x_range(), top + 0.5, Stroke::new(1.0_f32, palette::BORDER)),
+        ]),
+    );
+    inner
 }
 
-/// Checkbox with a squarer box than the global 8px widget radius.
+/// A status line at the left of the footer (e.g. "Encrypting…" with a spinner).
+fn footer_status(ui: &mut Ui, text: &str, spinner: bool) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if spinner {
+            ui.add(egui::Spinner::new().size(16.0).color(palette::LINK));
+        }
+        ui.label(RichText::new(text).size(13.0).color(palette::TEXT_DIM));
+    });
+}
+
+/// What a job is doing, for the footer ("Encrypting", "Checking").
+fn stage_label(stage: JobStage) -> &'static str {
+    match stage {
+        JobStage::Preparing => "Preparing",
+        JobStage::Encrypting => "Encrypting",
+        JobStage::Decrypting => "Decrypting",
+        JobStage::Checking => "Checking",
+        JobStage::Deleting => "Deleting",
+    }
+}
+
+/// A thin bar `width` wide, filled to `fraction`.
+fn progress_bar(ui: &mut Ui, width: f32, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, palette::BORDER);
+    let mut fill = rect;
+    fill.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    p.rect_filled(fill, 3.0, palette::ACCENT_HOVER);
+}
+
+/// The footer's status while a job runs: the stage, a bar and a percentage when the
+/// stage can be measured, a spinner when it can't.
+fn footer_progress(ui: &mut Ui, progress: &Progress) {
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
+    let stage = stage_label(progress.stage());
+    match progress.fraction() {
+        Some(f) => {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(stage).size(13.0).color(palette::TEXT_DIM));
+                progress_bar(ui, 90.0, f);
+                ui.label(
+                    RichText::new(format!("{:.0}%", f * 100.0))
+                        .font(fonts::mono(12.0))
+                        .color(palette::TEXT_DIM),
+                );
+            });
+        }
+        None => footer_status(ui, &format!("{stage}\u{2026}"), true),
+    }
+}
+
+/// Checkbox with a squarer box than the global widget radius.
 fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> egui::Response {
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
@@ -283,20 +478,38 @@ fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> egui::Response {
 }
 
 fn field_label(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).strong().color(palette::TEXT_DIM));
+    ui.label(
+        RichText::new(text)
+            .font(fonts::medium(13.0))
+            .color(palette::TEXT),
+    );
 }
 
 fn password_field<'t>(text: &'t mut String, hidden: bool, hint: &str) -> egui::TextEdit<'t> {
     egui::TextEdit::singleline(text)
         .password(hidden)
-        .hint_text(RichText::new(hint).color(palette::TEXT_FAINT))
+        .font(fonts::mono(15.0))
+        .hint_text(
+            RichText::new(hint)
+                .font(fonts::regular(14.0))
+                .color(palette::TEXT_FAINT),
+        )
         .desired_width(f32::INFINITY)
-        .margin(Margin::symmetric(10, 8))
+        .margin(Margin::symmetric(12, 11))
 }
 
-/// Small frameless accent-coloured text button.
+/// Frameless text button in the link colour.
 fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).small().color(palette::CYAN)).frame(false))
+    ui.add(
+        egui::Button::new(RichText::new(text).size(13.0).color(palette::LINK))
+            .frame(false)
+            .min_size(egui::vec2(0.0, 24.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn link_separator(ui: &mut Ui) {
+    ui.label(RichText::new("\u{00b7}").size(13.0).color(palette::TEXT_FAINT));
 }
 
 /// "Show"/"Hide" toggle on a field's label row.
@@ -322,7 +535,7 @@ fn new_password_label(ui: &mut Ui, label: &str, shown: Option<&mut bool>) -> boo
                 if link_button(ui, if *shown { "Hide" } else { "Show" }).clicked() {
                     *shown = !*shown;
                 }
-                ui.label(RichText::new("\u{00b7}").small().color(palette::TEXT_FAINT));
+                link_separator(ui);
             }
             suggest = link_button(ui, "Suggest")
                 .on_hover_text("Fill in a random passphrase of six words")
@@ -340,33 +553,68 @@ fn suggested_passphrase() -> Option<Zeroizing<String>> {
 
 /// Shown under the fields after Suggest, until the password is edited.
 fn suggested_note(ui: &mut Ui) {
-    ui.label(
-        RichText::new("Random passphrase. Save it in your password manager first: it can't be recovered.")
-            .small()
-            .color(palette::WARN),
-    );
+    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(palette::ACCENT.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, palette::LINK.gamma_multiply(0.35)))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "Save this passphrase in your password manager before you continue. \
+                     Radlock can't recover it.",
+                )
+                .size(13.0)
+                .color(palette::TEXT),
+            );
+        });
 }
 
-/// The "More options" toggle. When closed, it lists what's switched on inside, so a
-/// setting is never hidden. Returns true when clicked.
+/// The "More options" row, with a line above it. When closed, it lists what's switched
+/// on inside, so a setting is never hidden. Returns true when clicked.
 fn more_options_toggle(ui: &mut Ui, open: bool, active: &[&str]) -> bool {
-    let mut text = "More options".to_string();
+    ui.add_space(2.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 40.0),
+        egui::Sense::click(),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, "More options")
+    });
+    ui.painter()
+        .hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, palette::BORDER));
+    // egui's own collapsing arrow: drawn, so it doesn't depend on the font.
+    let mut icon = resp.clone();
+    icon.rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 6.0, rect.center().y),
+        egui::vec2(12.0, 12.0),
+    );
+    egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+    let p = ui.painter();
+    let color = if resp.hovered() {
+        palette::LINK
+    } else {
+        palette::TEXT
+    };
+    p.text(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "More options",
+        fonts::medium(14.0),
+        color,
+    );
     if !open && !active.is_empty() {
-        text.push_str(&format!(" \u{00b7} {}", active.join(", ")));
-    }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        // egui's own collapsing arrow: drawn, so it doesn't depend on the font.
-        let (_, icon) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
-        egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
-        let label = ui.add(
-            egui::Button::new(RichText::new(text).color(palette::TEXT_DIM))
-                .frame(false)
-                .min_size(egui::vec2(0.0, 22.0)),
+        p.text(
+            egui::pos2(rect.right(), rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            active.join(" \u{00b7} "),
+            fonts::mono(12.0),
+            palette::TEXT_FAINT,
         );
-        icon.clicked() || label.clicked()
-    })
-    .inner
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// Shown only when the output already exists: says so, with the checkbox to replace it.
@@ -376,7 +624,7 @@ fn replace_existing(ui: &mut Ui, existing: &Path, replace: &mut bool) {
             "A file named \u{201c}{}\u{201d} already exists here.",
             display_name(existing)
         ))
-        .small()
+        .size(13.0)
         .color(palette::WARN),
     );
     checkbox(ui, replace, "Replace it");
@@ -387,34 +635,59 @@ fn replace_existing(ui: &mut Ui, existing: &Path, replace: &mut bool) {
 fn keyfile_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) {
     ui.add_space(2.0);
     field_label(ui, label);
-    ui.horizontal(|ui| {
-        match path.as_deref() {
-            Some(p) => {
-                ui.label(RichText::new(display_name(p)).strong().color(palette::TEXT))
-                    .on_hover_text(p.display().to_string());
-            }
-            None => {
-                ui.label(
-                    RichText::new("No file chosen. Browse, or drop one here.")
-                        .color(palette::TEXT_FAINT),
-                );
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if secondary_button(ui, true, "Browse\u{2026}").clicked() {
-                if let Some(p) = rfd::FileDialog::new().set_title(label).pick_file() {
-                    *path = Some(p);
+    egui::Frame::new()
+        .fill(palette::INPUT)
+        .stroke(Stroke::new(1.0_f32, palette::BORDER_HI))
+        .corner_radius(6)
+        .inner_margin(Margin {
+            left: 12,
+            right: 4,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                match path.as_deref() {
+                    Some(p) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(display_name(p))
+                                    .font(fonts::mono(12.0))
+                                    .color(palette::TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(p.display().to_string());
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Browse, or drop a file here")
+                                .size(13.0)
+                                .color(palette::TEXT_FAINT),
+                        );
+                    }
                 }
-            }
-            if path.is_some() && link_button(ui, "Clear").clicked() {
-                *path = None;
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let browse = ui.add(
+                        egui::Button::new(RichText::new("Browse\u{2026}").size(13.0))
+                            .min_size(egui::vec2(0.0, 30.0)),
+                    );
+                    if browse.clicked() {
+                        if let Some(p) = rfd::FileDialog::new().set_title(label).pick_file() {
+                            *path = Some(p);
+                        }
+                    }
+                    if path.is_some() && link_button(ui, "Clear").clicked() {
+                        *path = None;
+                    }
+                });
+            });
         });
-    });
 }
 
 fn error_note(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).small().color(palette::DANGER));
+    ui.label(RichText::new(text).size(13.0).color(palette::DANGER));
 }
 
 fn keyfile_warning(ui: &mut Ui) {
@@ -423,9 +696,19 @@ fn keyfile_warning(ui: &mut Ui) {
             "You'll need the password and this exact file to open it. Keep a copy of \
              the keyfile somewhere safe: if it's lost or edited, the file can't be opened.",
         )
-        .small()
+        .size(12.0)
         .color(palette::WARN),
     );
+}
+
+/// A check-mark line ("✔ Passwords match"), or a cross in red.
+fn status_line(ui: &mut Ui, ok: bool, text: &str) {
+    let (mark, color) = if ok {
+        ("\u{2714}", palette::SUCCESS)
+    } else {
+        ("\u{2716}", palette::DANGER)
+    };
+    ui.label(RichText::new(format!("{mark}  {text}")).size(12.0).color(color));
 }
 
 /// Error text for the window. The library's messages are written for the command
@@ -481,47 +764,50 @@ fn password_strength(pw: &str) -> (usize, &'static str, Color32) {
     match score {
         1 => (1, "Weak", palette::DANGER),
         2 => (2, "Fair", palette::WARN),
-        3 => (3, "Good", palette::CYAN),
+        3 => (3, "Good", palette::LINK),
         _ => (4, "Strong", palette::SUCCESS),
     }
 }
 
+/// Four segments across the page, with the rating at the right.
 fn strength_meter(ui: &mut Ui, pw: &str) {
     let (score, label, color) = password_strength(pw);
-    ui.horizontal(|ui| {
-        let seg_w = 34.0;
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(seg_w * 4.0 + 4.0 * 3.0, 6.0),
-            egui::Sense::hover(),
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 16.0),
+        egui::Sense::hover(),
+    );
+    let word_w = 64.0;
+    let gap = 6.0;
+    let seg_w = (rect.width() - word_w - 3.0 * gap) / 4.0;
+    let p = ui.painter();
+    for i in 0..4 {
+        let x = rect.left() + i as f32 * (seg_w + gap);
+        let seg = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - 2.0),
+            egui::vec2(seg_w, 4.0),
         );
-        for i in 0..4 {
-            let x = rect.left() + i as f32 * (seg_w + 4.0);
-            let seg = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top()),
-                egui::vec2(seg_w, rect.height()),
-            );
-            let fill = if i < score {
-                color
-            } else {
-                palette::SURFACE_HI2
-            };
-            ui.painter().rect_filled(seg, 3.0, fill);
-        }
-        ui.add_space(4.0);
-        ui.label(RichText::new(label).small().strong().color(color));
-        if pw.chars().count() < MIN_RECOMMENDED_PASSWORD_LEN {
-            ui.label(
-                RichText::new(format!("use {MIN_RECOMMENDED_PASSWORD_LEN}+ characters"))
-                    .small()
-                    .color(palette::TEXT_FAINT),
-            );
-        }
-    });
+        let fill = if i < score { color } else { palette::BORDER };
+        p.rect_filled(seg, 2.0, fill);
+    }
+    p.text(
+        egui::pos2(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        label,
+        fonts::mono(12.0),
+        color,
+    );
+    if pw.chars().count() < MIN_RECOMMENDED_PASSWORD_LEN {
+        ui.label(
+            RichText::new(format!("Use {MIN_RECOMMENDED_PASSWORD_LEN} or more characters"))
+                .size(12.0)
+                .color(palette::TEXT_FAINT),
+        );
+    }
 }
 
 /// Resizes the (non-resizable) window to fit what was drawn this frame.
 fn fit_window_to_content(ctx: &egui::Context, ui: &Ui) {
-    let wanted = (ui.min_rect().bottom() + PAGE_MARGIN as f32).ceil();
+    let wanted = (ui.min_rect().bottom() + PAGE_MARGIN_BOTTOM as f32).ceil();
     let current = ctx.screen_rect().height();
     if (wanted - current).abs() > 1.0 {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -529,6 +815,32 @@ fn fit_window_to_content(ctx: &egui::Context, ui: &Ui) {
             wanted,
         )));
     }
+}
+
+/// "2.4 MB", the way Explorer counts (1 KB = 1024 bytes).
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if v < 10.0 {
+        format!("{v:.1} {}", UNITS[unit])
+    } else {
+        format!("{v:.0} {}", UNITS[unit])
+    }
+}
+
+/// The folder a path is in, for the detail line under a title.
+fn parent_display(p: &Path) -> String {
+    p.parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default()
 }
 
 fn display_name(p: &Path) -> String {
@@ -577,6 +889,41 @@ enum FormStatus {
     Idle,
     Working(Receiver<Result<JobDone, Error>>),
     Failed(String),
+}
+
+/// The line under the form's title: "2.4 MB → report.pdf.radlock" when encrypting,
+/// the folder the file is in when decrypting.
+fn form_detail(action: Action, target: &Path) -> String {
+    match action {
+        Action::Encrypt => {
+            let out = radlock::ops::default_encrypt_output(target)
+                .map(|o| display_name(&o))
+                .unwrap_or_default();
+            match std::fs::metadata(target) {
+                Ok(m) if m.is_file() => format!("{} \u{2192} {out}", human_size(m.len())),
+                _ => format!("\u{2192} {out}"),
+            }
+        }
+        Action::Decrypt => parent_display(target),
+    }
+}
+
+/// Tags for the decrypt window, from the file's header.
+fn file_tags(info: &radlock::FileInfo) -> Vec<String> {
+    let mut tags = vec![human_size(info.size)];
+    if info.kind == PayloadKind::Folder {
+        tags.push("folder".into());
+    }
+    if info.compressed {
+        tags.push("compressed".into());
+    }
+    if info.recovery {
+        tags.push("recovery data".into());
+    }
+    if info.needs_keyfile {
+        tags.push("keyfile".into());
+    }
+    tags
 }
 
 /// Result-screen lines for a decryption that needed its recovery data.
@@ -655,11 +1002,24 @@ struct Session {
     /// Shown above the session controls (e.g. the file was repaired when opened).
     notice: Vec<String>,
     job: Option<Receiver<Result<(), Error>>>,
+    /// How far Close and Encrypt has got.
+    progress: Progress,
     error: Option<SessionError>,
     /// The user tried to close the window while the folder is still decrypted.
     confirm_close: bool,
     /// Close the window automatically once re-encryption succeeds.
     close_when_done: bool,
+    opened_at: Instant,
+}
+
+/// "Open for 12 min", for the unlocked-folder window.
+fn open_for(since: Instant) -> String {
+    let mins = since.elapsed().as_secs() / 60;
+    match mins {
+        0 => "Open for less than a minute".into(),
+        1..60 => format!("Open for {mins} min"),
+        _ => format!("Open for {} h {} min", mins / 60, mins % 60),
+    }
 }
 
 struct Finished {
@@ -675,8 +1035,12 @@ enum Stage {
 }
 
 struct App {
-    logo: TextureHandle,
     action: Action,
+    /// The line under the title: a size and the output name, or the folder.
+    detail: String,
+    /// Decrypting: what the file's header says, shown as tags under the title
+    /// ("2.1 MB", "compressed", "recovery data"). Empty if the header is unreadable.
+    tags: Vec<String>,
     target: PathBuf,
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
@@ -709,10 +1073,12 @@ struct App {
     storage_note: Option<&'static str>,
     /// Encrypting: "More options" (keyfile, recovery data) is expanded.
     more_open: bool,
+    /// How far the running job (encrypt, decrypt or test) has got.
+    progress: Progress,
 }
 
 impl App {
-    fn new(logo: TextureHandle, action: Action, target: PathBuf) -> Self {
+    fn new(action: Action, target: PathBuf) -> Self {
         // An unreadable header is reported when decrypting; assume defaults here.
         let info = (action == Action::Decrypt)
             .then(|| inspect(&target).ok())
@@ -720,8 +1086,9 @@ impl App {
         let keyfile_required = info.is_some_and(|i| i.needs_keyfile);
         let decrypts_folder = info.is_some_and(|i| i.kind == PayloadKind::Folder);
         Self {
-            logo,
             action,
+            detail: form_detail(action, &target),
+            tags: info.map(|i| file_tags(&i)).unwrap_or_default(),
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             overwrite: false,
@@ -746,6 +1113,7 @@ impl App {
                 .then(|| radlock::wipe::storage_note(&target))
                 .flatten(),
             more_open: false,
+            progress: Progress::new(),
             target,
         }
     }
@@ -759,10 +1127,12 @@ impl App {
         let target = self.target.clone();
         let password = self.password.clone();
         let keyfile = self.wants_keyfile().then(|| self.keyfile.clone()).flatten();
+        self.progress = Progress::new();
+        let progress = self.progress.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = credentials(&password, keyfile.as_deref())
-                .and_then(|creds| radlock::verify(&target, &creds));
+                .and_then(|creds| radlock::verify_with_progress(&target, &creds, &progress));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -860,6 +1230,8 @@ impl App {
         let delete_original = self.delete_original;
         let decrypts_folder = self.decrypts_folder;
         let recovery = self.recovery;
+        self.progress = Progress::new();
+        let progress = self.progress.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
@@ -869,6 +1241,7 @@ impl App {
                         let opts = EncryptOptions {
                             force: overwrite,
                             recovery,
+                            progress,
                             ..Default::default()
                         };
                         let out = if delete_original {
@@ -881,7 +1254,13 @@ impl App {
                     Action::Decrypt => {
                         let out = radlock::ops::default_decrypt_output(&target)?;
                         let out = if decrypts_folder { free_path(&out) } else { out };
-                        let done = radlock::ops::decrypt(&target, Some(&out), &creds, overwrite)?;
+                        let done = radlock::decrypt_with_progress(
+                            &target,
+                            Some(&out),
+                            &creds,
+                            overwrite,
+                            &progress,
+                        )?;
                         let notes = repair_notes(&done);
                         (done.output, notes)
                     }
@@ -909,8 +1288,10 @@ impl App {
         let folder = s.folder.clone();
         let enc = s.enc.clone();
         let creds = s.creds.clone();
+        s.progress = Progress::new();
         let opts = EncryptOptions {
             recovery: s.recovery,
+            progress: s.progress.clone(),
             ..Default::default()
         };
         let ctx2 = ctx.clone();
@@ -964,9 +1345,11 @@ impl App {
                             recovery: inspect(&self.target).is_ok_and(|i| i.recovery),
                             notice: notes,
                             job: None,
+                            progress: Progress::new(),
                             error: None,
                             confirm_close: false,
                             close_when_done: false,
+                            opened_at: Instant::now(),
                         })
                     }
                     Ok(JobDone {
@@ -1060,23 +1443,30 @@ impl App {
 
     fn form_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let verb = self.action.verb();
-        let kind = if self.target.is_dir() {
-            "folder"
+        let kind = match self.action {
+            Action::Encrypt if self.target.is_dir() => "folder",
+            Action::Decrypt if self.decrypts_folder => "folder",
+            _ => "file",
+        };
+        if self.tags.is_empty() {
+            header(
+                ui,
+                &format!("{verb} {kind}"),
+                palette::LINK,
+                &display_name(&self.target),
+                Some(&self.detail),
+                Some(&self.target),
+            );
         } else {
-            "file"
-        };
-        let kicker = match self.action {
-            Action::Encrypt => format!("ENCRYPT {}", kind.to_uppercase()),
-            Action::Decrypt => "DECRYPT".to_string(),
-        };
-        header(
-            ui,
-            &self.logo,
-            &kicker,
-            palette::ACCENT_HOVER,
-            &display_name(&self.target),
-            Some(&self.target),
-        );
+            header_tags(
+                ui,
+                &format!("{verb} {kind}"),
+                palette::LINK,
+                &display_name(&self.target),
+                &self.tags,
+                Some(&self.target),
+            );
+        }
 
         let working =
             matches!(self.stage, Stage::Form(FormStatus::Working(_))) || self.testing();
@@ -1133,12 +1523,11 @@ impl App {
                 }
                 enter |= c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if !self.confirm.is_empty() {
-                    let (text, color) = if *self.password == *self.confirm {
-                        ("\u{2714} Passwords match", palette::SUCCESS)
+                    if *self.password == *self.confirm {
+                        status_line(ui, true, "Passwords match");
                     } else {
-                        ("Passwords don't match", palette::DANGER)
-                    };
-                    ui.label(RichText::new(text).small().color(color));
+                        status_line(ui, false, "Passwords don't match");
+                    }
                 }
                 if self.suggested {
                     suggested_note(ui);
@@ -1167,7 +1556,7 @@ impl App {
                             display_name(out),
                             display_name(&free_path(out))
                         ))
-                        .small()
+                        .size(13.0)
                         .color(palette::TEXT_DIM),
                     );
                 }
@@ -1192,7 +1581,6 @@ impl App {
                 if self.recovery {
                     active.push("recovery data");
                 }
-                ui.add_space(2.0);
                 if more_options_toggle(ui, self.more_open, &active) {
                     self.more_open = !self.more_open;
                 }
@@ -1233,7 +1621,7 @@ impl App {
                      you remember the password.",
                 );
                 if let Some(note) = self.storage_note {
-                    ui.label(RichText::new(note).small().color(palette::TEXT_FAINT));
+                    ui.label(RichText::new(note).size(12.0).color(palette::TEXT_FAINT));
                 }
             });
         }
@@ -1260,7 +1648,7 @@ impl App {
                     }
                 }),
                 Ok(_) => banner(ui, Tone::Success, 0.0, |ui| {
-                    banner_title(ui, Tone::Success, "\u{2714} This file opens and is intact");
+                    banner_title(ui, Tone::Success, "\u{2714}  Test passed");
                     body_text(ui, "The password is right and every part of the file checks out.");
                 }),
                 Err(msg) => banner(ui, Tone::Danger, 0.0, |ui| {
@@ -1274,13 +1662,7 @@ impl App {
         if self.action == Action::Decrypt && !working {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                if link_button(ui, "Change this file's password\u{2026}").clicked() {
-                    self.mode = Mode::ChangePassword;
-                    self.focus_requested = false;
-                    self.stage = Stage::Form(FormStatus::Idle);
-                    self.test = TestState::Idle;
-                }
-                ui.label(RichText::new("\u{00b7}").small().color(palette::TEXT_FAINT));
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let test = ui
                     .add_enabled_ui(problem.is_none(), |ui| link_button(ui, "Test file"))
                     .inner
@@ -1288,6 +1670,13 @@ impl App {
                     .on_disabled_hover_text(problem.unwrap_or_default());
                 if test.clicked() {
                     self.start_test_job(ctx);
+                }
+                link_separator(ui);
+                if link_button(ui, "Change password\u{2026}").clicked() {
+                    self.mode = Mode::ChangePassword;
+                    self.focus_requested = false;
+                    self.stage = Stage::Form(FormStatus::Idle);
+                    self.test = TestState::Idle;
                 }
             });
         }
@@ -1300,15 +1689,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if working {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spinner();
-                    let msg = match self.action {
-                        _ if self.testing() => "Testing\u{2026}",
-                        Action::Encrypt => "Encrypting\u{2026}",
-                        Action::Decrypt => "Decrypting\u{2026}",
-                    };
-                    ui.label(RichText::new(msg).color(palette::TEXT_DIM));
-                });
+                footer_progress(ui, &self.progress);
             }
         });
 
@@ -1321,10 +1702,10 @@ impl App {
     fn change_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         header(
             ui,
-            &self.logo,
-            "CHANGE PASSWORD",
-            palette::ACCENT_HOVER,
+            "Change password",
+            palette::LINK,
             &display_name(&self.target),
+            Some(&self.detail),
             Some(&self.target),
         );
         let working = matches!(self.stage, Stage::Form(FormStatus::Working(_)));
@@ -1377,12 +1758,11 @@ impl App {
             }
             submit |= c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if !self.new_confirm.is_empty() {
-                let (text, color) = if *self.new_password == *self.new_confirm {
-                    ("\u{2714} Passwords match", palette::SUCCESS)
+                if *self.new_password == *self.new_confirm {
+                    status_line(ui, true, "Passwords match");
                 } else {
-                    ("Passwords don't match", palette::DANGER)
-                };
-                ui.label(RichText::new(text).small().color(color));
+                    status_line(ui, false, "Passwords don't match");
+                }
             }
             if self.suggested {
                 suggested_note(ui);
@@ -1409,7 +1789,7 @@ impl App {
             }
             ui.label(
                 RichText::new("Only the file's header is rewritten, so this is quick at any size.")
-                    .small()
+                    .size(12.0)
                     .color(palette::TEXT_FAINT),
             );
         });
@@ -1433,10 +1813,7 @@ impl App {
                 self.stage = Stage::Form(FormStatus::Idle);
             }
             if working {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Changing\u{2026}").color(palette::TEXT_DIM));
-                });
+                footer_status(ui, "Changing\u{2026}", true);
             }
         });
 
@@ -1495,25 +1872,53 @@ impl App {
 
         header(
             ui,
-            &self.logo,
-            "FOLDER UNLOCKED",
+            "\u{25cf} Unlocked",
             palette::SUCCESS,
             &display_name(&s.folder),
+            Some(&open_for(s.opened_at)),
             Some(&s.folder),
         );
+        ctx.request_repaint_after(Duration::from_secs(30));
 
+        // The folder's path, with a link to open it.
+        egui::Frame::new()
+            .fill(palette::INPUT)
+            .stroke(Stroke::new(1.0_f32, palette::BORDER_HI))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if link_button(ui, "Open in Explorer").clicked() {
+                            open_in_explorer(&s.folder);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(s.folder.display().to_string())
+                                        .font(fonts::mono(12.0))
+                                        .color(palette::TEXT_DIM),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(s.folder.display().to_string());
+                        });
+                    });
+                });
+            });
+        ui.add_space(4.0);
         body_text(
             ui,
             format!(
-                "Work with your files, then click Close and Encrypt. Changes are saved back \
-                 to {} with the same password (and keyfile) and the decrypted folder \
-                 is removed.",
+                "Work with your files, then click Close and Encrypt. Your changes are saved \
+                 into {} with the same password, and the decrypted folder is removed.",
                 display_name(&s.enc)
             ),
         );
         ui.label(
             RichText::new("Save your work in other apps first: some editors can't be detected.")
-                .small()
+                .size(12.0)
                 .color(palette::TEXT_FAINT),
         );
         if !s.notice.is_empty() {
@@ -1593,14 +1998,8 @@ impl App {
         } else {
             footer(ui, |ui| {
                 relock |= primary_button(ui, !busy, "Close and Encrypt").clicked();
-                if secondary_button(ui, !busy, "Open folder").clicked() {
-                    open_in_explorer(&s.folder);
-                }
                 if busy {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Encrypting\u{2026}").color(palette::TEXT_DIM));
-                    });
+                    footer_progress(ui, &s.progress);
                 }
             });
         }
@@ -1614,7 +2013,7 @@ impl App {
     }
 
     fn finished_ui(&self, ui: &mut Ui, ctx: &egui::Context, done: &Finished) {
-        header(ui, &self.logo, "DONE", palette::SUCCESS, done.title, None);
+        header(ui, "Done", palette::SUCCESS, done.title, None, None);
         banner(ui, Tone::Success, 0.0, |ui| {
             banner_title(
                 ui,
@@ -1624,7 +2023,7 @@ impl App {
             ui.add(
                 egui::Label::new(
                     RichText::new(done.output.display().to_string())
-                        .small()
+                        .font(fonts::mono(12.0))
                         .color(palette::TEXT_DIM),
                 )
                 .wrap(),
@@ -1754,9 +2153,9 @@ fn main() -> eframe::Result {
             Ok(match launch {
                 Launch::Run(action, mut paths) if paths.len() == 1 => {
                     let path = paths.remove(0);
-                    Box::new(App::new(logo, action, path)) as Box<dyn eframe::App>
+                    Box::new(App::new(action, path)) as Box<dyn eframe::App>
                 }
-                Launch::Run(action, paths) => Box::new(batch::BatchApp::new(logo, action, paths)),
+                Launch::Run(action, paths) => Box::new(batch::BatchApp::new(action, paths)),
                 #[cfg(windows)]
                 Launch::Setup => Box::new(Setup::new(logo)),
                 #[cfg(not(windows))]
@@ -1777,22 +2176,15 @@ impl eframe::App for Usage {
         egui::CentralPanel::default()
             .frame(page_frame())
             .show(ctx, |ui| {
-                header(
-                    ui,
-                    &self.logo,
-                    "RADLOCK",
-                    palette::ACCENT_HOVER,
-                    "A padlock for your files",
-                    None,
-                );
+                brand(ui, &self.logo);
                 body_text(
                     ui,
                     "This program is normally started from Explorer: double-click a .radlock \
-                 file, or right-click a file or folder.",
+                     file, or right-click a file or folder.",
                 );
                 ui.label(
                     RichText::new("radlock-gui [encrypt|decrypt] <path>...")
-                        .monospace()
+                        .font(fonts::mono(12.0))
                         .color(palette::TEXT_FAINT),
                 );
                 footer(ui, |ui| {
@@ -1889,19 +2281,42 @@ impl Setup {
     }
 }
 
+/// The app icon, the name and the tagline, then the divider: the top of the setup and
+/// fallback windows.
+fn brand(ui: &mut Ui, logo: &TextureHandle) {
+    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(56.0, 56.0)));
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.label(
+        RichText::new("radlock")
+            .font(fonts::mono_semibold(28.0))
+            .color(palette::TEXT),
+    );
+    ui.label(
+        RichText::new("A padlock for your files.")
+            .size(15.0)
+            .color(palette::TEXT_DIM),
+    );
+    ui.spacing_mut().item_spacing.y = 8.0;
+    divider(ui, palette::ACCENT);
+}
+
+/// A line with a check mark (what Install does), or a bullet (how to use it), and an
+/// optional detail line below.
 #[cfg(windows)]
-fn step(ui: &mut Ui, title: &str, detail: Option<&str>) {
+fn step(ui: &mut Ui, done: bool, title: &str, detail: Option<&str>) {
     ui.horizontal_top(|ui| {
-        ui.label(
-            RichText::new("\u{2022}")
-                .strong()
-                .color(palette::ACCENT_HOVER),
-        );
+        let (mark, color) = if done {
+            ("\u{2714}", palette::SUCCESS)
+        } else {
+            ("\u{2022}", palette::LINK)
+        };
+        ui.label(RichText::new(mark).strong().color(color));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(RichText::new(title).color(palette::TEXT));
             if let Some(d) = detail {
-                ui.label(RichText::new(d).small().color(palette::TEXT_FAINT));
+                ui.label(RichText::new(d).size(12.0).color(palette::TEXT_FAINT));
             }
         });
     });
@@ -1913,34 +2328,34 @@ impl eframe::App for Setup {
         egui::CentralPanel::default()
             .frame(page_frame())
             .show(ctx, |ui| {
-                let (kicker, tone) = if self.installed {
-                    ("SETUP \u{00b7} INSTALLED", palette::SUCCESS)
-                } else {
-                    ("SETUP", palette::ACCENT_HOVER)
-                };
-                header(ui, &self.logo, kicker, tone, "Radlock", None);
+                brand(ui, &self.logo);
 
                 if self.installed {
-                    body_text(ui, "Radlock is installed for your account.");
+                    ui.label(
+                        RichText::new("\u{2714}  Installed for your account")
+                            .font(fonts::semibold(14.0))
+                            .color(palette::SUCCESS),
+                    );
                     ui.add_space(2.0);
                     step(
                         ui,
+                        false,
                         "Right-click a file or folder, then Encrypt with Radlock",
                         (!self.modern_menu)
                             .then_some("On Windows 11: Show more options, or Shift+right-click"),
                     );
-                    step(ui, "Double-click a .radlock file to decrypt it", None);
+                    step(ui, false, "Double-click a .radlock file to decrypt it", None);
                 } else {
-                    body_text(
-                        ui,
-                        "Adds Radlock to the Explorer right-click menu, and lets you \
-                     double-click .radlock files to open them.",
-                    );
+                    step(ui, true, "Adds Encrypt with Radlock to the right-click menu", None);
+                    step(ui, true, "Opens .radlock files when you double-click them", None);
+                    step(ui, true, "Installs for your account only", None);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Installs for your account only. On Windows 11, approve the                              CertUtil prompt to put Radlock on the main right-click menu.",
+                            "On Windows 11, Windows asks once for approval (a CertUtil \
+                             prompt) so Radlock can be on the main right-click menu.",
                         )
-                        .small()
+                        .size(12.0)
                         .color(palette::TEXT_FAINT),
                     );
                 }
@@ -1949,7 +2364,7 @@ impl eframe::App for Setup {
                     ui.add_space(4.0);
                     let tone = if *ok { Tone::Success } else { Tone::Danger };
                     banner(ui, tone, 0.0, |ui| {
-                        ui.label(RichText::new(msg.as_str()).color(palette::TEXT));
+                        ui.label(RichText::new(msg.as_str()).size(13.0).color(palette::TEXT));
                     });
                 }
 
@@ -1971,6 +2386,7 @@ impl eframe::App for Setup {
                         if secondary_button(ui, true, "Close").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
+                        version_label(ui);
                     }
                 });
                 fit_window_to_content(ctx, ui);
@@ -1982,9 +2398,31 @@ impl eframe::App for Setup {
     }
 }
 
+/// "v0.5.0" at the left of the footer.
+#[cfg(windows)]
+fn version_label(ui: &mut Ui) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(
+            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                .font(fonts::mono(12.0))
+                .color(palette::TEXT_FAINT),
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_read_like_explorer() {
+        assert_eq!(human_size(0), "0 bytes");
+        assert_eq!(human_size(1023), "1023 bytes");
+        assert_eq!(human_size(1024), "1.0 KB");
+        assert_eq!(human_size(2_516_582), "2.4 MB");
+        assert_eq!(human_size(15 * 1024 * 1024), "15 MB");
+        assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
 
     #[test]
     fn suggested_passphrases_rate_strong() {

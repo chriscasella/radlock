@@ -8,8 +8,7 @@
 
 use super::*;
 use radlock::{encrypt_items, encrypt_items_and_delete, PayloadKind};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Combine {
@@ -28,14 +27,16 @@ enum Status {
     Idle,
     Working {
         rx: Receiver<std::result::Result<Vec<ItemResult>, String>>,
-        done: Arc<AtomicUsize>,
+        /// Whether each finished step worked, in order.
+        outcomes: Arc<Mutex<Vec<bool>>>,
+        /// How far the current step has got.
+        progress: Progress,
     },
     Failed(String),
     Finished(Vec<ItemResult>),
 }
 
 pub struct BatchApp {
-    logo: TextureHandle,
     action: Action,
     items: Vec<PathBuf>,
     password: Zeroizing<String>,
@@ -77,7 +78,7 @@ fn short_name(p: &Path) -> String {
 }
 
 impl BatchApp {
-    pub fn new(logo: TextureHandle, action: Action, items: Vec<PathBuf>) -> Self {
+    pub fn new(action: Action, items: Vec<PathBuf>) -> Self {
         let keyfile_required = action == Action::Decrypt
             && items
                 .iter()
@@ -97,7 +98,6 @@ impl BatchApp {
             Vec::new()
         };
         Self {
-            logo,
             action,
             items,
             password: Zeroizing::new(String::new()),
@@ -208,7 +208,8 @@ impl BatchApp {
     fn start(&mut self, ctx: &egui::Context, testing: bool) {
         self.testing = testing;
         let (tx, rx) = channel();
-        let done = Arc::new(AtomicUsize::new(0));
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let progress = Progress::new();
         let action = self.action;
         let items = self.items.clone();
         let password = self.password.clone();
@@ -216,16 +217,20 @@ impl BatchApp {
         let opts = EncryptOptions {
             force: self.overwrite,
             recovery: self.recovery,
+            progress: progress.clone(),
             ..Default::default()
         };
         let delete = self.delete_original;
         let combine = self.combine;
         let archive = self.archive_path();
-        let counter = done.clone();
+        let finished = outcomes.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let tick = || {
-                counter.fetch_add(1, Ordering::SeqCst);
+            let progress = opts.progress.clone();
+            let tick = |ok: bool| {
+                if let Ok(mut f) = finished.lock() {
+                    f.push(ok);
+                }
                 ctx2.request_repaint();
             };
             let result = (|| {
@@ -247,7 +252,7 @@ impl BatchApp {
                                 .map(|out| (out, Vec::new()))
                                 .map_err(|e| friendly_error(&e)),
                         });
-                        tick();
+                        tick(results.last().is_some_and(|r| r.outcome.is_ok()));
                     }
                     (Action::Encrypt, Combine::Separately) => {
                         for item in &items {
@@ -262,7 +267,7 @@ impl BatchApp {
                                     .map(|out| (out, Vec::new()))
                                     .map_err(|e| friendly_error(&e)),
                             });
-                            tick();
+                            tick(results.last().is_some_and(|r| r.outcome.is_ok()));
                         }
                     }
                     (Action::Decrypt, _) if testing => {
@@ -273,7 +278,7 @@ impl BatchApp {
                                 } else {
                                     &password_only
                                 };
-                                radlock::verify(item, c)
+                                radlock::verify_with_progress(item, c, &progress)
                             });
                             results.push(ItemResult {
                                 name: display_name(item),
@@ -281,7 +286,7 @@ impl BatchApp {
                                     .map(|v| (item.clone(), verify_notes(&v)))
                                     .map_err(|e| friendly_error(&e)),
                             });
-                            tick();
+                            tick(results.last().is_some_and(|r| r.outcome.is_ok()));
                         }
                     }
                     (Action::Decrypt, _) => {
@@ -297,7 +302,13 @@ impl BatchApp {
                                 } else {
                                     &password_only
                                 };
-                                radlock::ops::decrypt(item, Some(&out), c, opts.force)
+                                radlock::decrypt_with_progress(
+                                    item,
+                                    Some(&out),
+                                    c,
+                                    opts.force,
+                                    &progress,
+                                )
                             })();
                             results.push(ItemResult {
                                 name: display_name(item),
@@ -308,7 +319,7 @@ impl BatchApp {
                                     })
                                     .map_err(|e| friendly_error(&e)),
                             });
-                            tick();
+                            tick(results.last().is_some_and(|r| r.outcome.is_ok()));
                         }
                     }
                 }
@@ -317,7 +328,11 @@ impl BatchApp {
             let _ = tx.send(result);
             ctx2.request_repaint();
         });
-        self.status = Status::Working { rx, done };
+        self.status = Status::Working {
+            rx,
+            outcomes,
+            progress,
+        };
     }
 
     fn poll(&mut self) {
@@ -363,16 +378,16 @@ impl BatchApp {
     fn form_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let n = self.items.len();
         let kicker = match self.action {
-            Action::Encrypt => format!("ENCRYPT {n} ITEMS"),
-            Action::Decrypt => format!("DECRYPT {n} FILES"),
+            Action::Encrypt => format!("Encrypt {n} items"),
+            Action::Decrypt => format!("Decrypt {n} files"),
         };
         let folder = self.folder();
         header(
             ui,
-            &self.logo,
             &kicker,
-            palette::ACCENT_HOVER,
+            palette::LINK,
             &format!("{} and {} more", display_name(&self.items[0]), n - 1),
+            Some(&folder.display().to_string()),
             Some(&folder),
         );
         self.item_list(ui);
@@ -407,7 +422,7 @@ impl BatchApp {
                         ui.add_space(24.0);
                         ui.label(
                             RichText::new("Decrypts to a folder with this name.")
-                                .small()
+                                .size(12.0)
                                 .color(palette::TEXT_FAINT),
                         );
                     });
@@ -580,27 +595,150 @@ impl BatchApp {
                     .on_disabled_hover_text(problem.clone().unwrap_or_default())
                     .clicked();
             }
-            if let Status::Working { done, .. } = &self.status {
-                let step = (done.load(Ordering::SeqCst) + 1).min(self.steps());
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spinner();
-                    let msg = match self.action {
-                        _ if self.testing => "Testing",
-                        Action::Encrypt => "Encrypting",
-                        Action::Decrypt => "Decrypting",
-                    };
-                    let text = if self.steps() > 1 {
-                        format!("{msg} {step} of {}\u{2026}", self.steps())
-                    } else {
-                        format!("{msg}\u{2026}")
-                    };
-                    ui.label(RichText::new(text).color(palette::TEXT_DIM));
-                });
-            }
         });
         if (submit || test) && !working && problem.is_none() {
             self.start(ctx, test);
         }
+    }
+
+    /// While the job runs: a bar for the whole job, then each item with a check mark
+    /// (or a cross) once done, the current one with its percentage, the rest waiting.
+    fn working_ui(&self, ui: &mut Ui, outcomes: &[bool], progress: &Progress) {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        let steps = self.steps();
+        let n = self.items.len();
+        let verb = match self.action {
+            _ if self.testing => "Testing",
+            Action::Encrypt => "Encrypting",
+            Action::Decrypt => "Decrypting",
+        };
+        let title = match self.action {
+            Action::Encrypt if self.combine == Combine::OneArchive => {
+                format!("Into {}", display_name(&self.archive_path()))
+            }
+            Action::Encrypt => "Each into its own .radlock file".to_string(),
+            Action::Decrypt => "With the same password".to_string(),
+        };
+        let folder = self.folder();
+        let noun = match self.action {
+            Action::Encrypt => "items",
+            Action::Decrypt => "files",
+        };
+        header(
+            ui,
+            &format!("{verb} {n} {noun}"),
+            palette::LINK,
+            &title,
+            Some(&folder.display().to_string()),
+            Some(&folder),
+        );
+
+        let current = progress.fraction().unwrap_or(0.0);
+        let overall = (outcomes.len() as f32 + current) / steps as f32;
+        progress_bar(ui, ui.available_width(), overall);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{} of {steps} done", outcomes.len()))
+                    .font(fonts::mono(12.0))
+                    .color(palette::TEXT_DIM),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(stage_label(progress.stage()))
+                        .font(fonts::mono(12.0))
+                        .color(palette::TEXT_DIM),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        // One row per step: the items, or the combined file.
+        let rows: Vec<String> = if steps == 1 && n > 1 {
+            vec![display_name(&self.archive_path())]
+        } else {
+            self.items.iter().map(|p| display_name(p)).collect()
+        };
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, name) in rows.iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 40.0),
+                        egui::Sense::hover(),
+                    );
+                    let p = ui.painter();
+                    p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, palette::BORDER));
+                    let mid = rect.center().y;
+                    let icon = egui::pos2(rect.left() + 8.0, mid);
+                    let (text_color, right) = match outcomes.get(i) {
+                        Some(true) => {
+                            p.text(icon, egui::Align2::CENTER_CENTER, "\u{2714}", fonts::regular(13.0), palette::SUCCESS);
+                            (palette::TEXT, String::new())
+                        }
+                        Some(false) => {
+                            p.text(icon, egui::Align2::CENTER_CENTER, "\u{2716}", fonts::regular(13.0), palette::DANGER);
+                            (palette::TEXT, "failed".to_string())
+                        }
+                        None if i == outcomes.len() => {
+                            // A turning arc, like egui's spinner.
+                            let t = ui.input(|inp| inp.time) as f32;
+                            let start = t * 4.0;
+                            let pts: Vec<egui::Pos2> = (0..=16)
+                                .map(|k| {
+                                    let a = start + k as f32 / 16.0 * 4.5;
+                                    icon + 5.0 * egui::vec2(a.cos(), a.sin())
+                                })
+                                .collect();
+                            p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, palette::LINK)));
+                            let pct = progress
+                                .fraction()
+                                .map(|f| format!("{:.0}%", f * 100.0))
+                                .unwrap_or_default();
+                            (palette::TEXT, pct)
+                        }
+                        None => {
+                            p.circle_filled(icon, 3.0, palette::TEXT_FAINT);
+                            (palette::TEXT_DIM, String::new())
+                        }
+                    };
+                    let right_w = if right.is_empty() { 0.0 } else { 56.0 };
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 26.0, rect.top()),
+                        egui::pos2(rect.right() - right_w, rect.bottom()),
+                    );
+                    let galley = ui.painter().layout_no_wrap(
+                        name.clone(),
+                        fonts::regular(14.0),
+                        text_color,
+                    );
+                    // One line only: long names are cut off at the right.
+                    ui.painter().with_clip_rect(text_rect).galley(
+                        egui::pos2(text_rect.left(), mid - galley.rows[0].height() / 2.0),
+                        galley,
+                        text_color,
+                    );
+                    if !right.is_empty() {
+                        ui.painter().text(
+                            egui::pos2(rect.right(), mid),
+                            egui::Align2::RIGHT_CENTER,
+                            right,
+                            fonts::mono(12.0),
+                            palette::TEXT_DIM,
+                        );
+                    }
+                }
+            });
+        footer(ui, |ui| {
+            let note = if self.delete_original && self.action == Action::Encrypt {
+                "Originals are deleted once each is checked"
+            } else if self.testing {
+                "Nothing is written to disk"
+            } else {
+                "Keep this window open until it finishes"
+            };
+            footer_status(ui, note, false);
+        });
     }
 
     fn finished_ui(&self, ui: &mut Ui, ctx: &egui::Context, results: &[ItemResult]) {
@@ -615,7 +753,7 @@ impl BatchApp {
         } else {
             (format!("{ok} of {} {verb}", results.len()), palette::WARN)
         };
-        header(ui, &self.logo, "DONE", tone, &title, None);
+        header(ui, "Done", tone, &title, None, None);
         egui::ScrollArea::vertical()
             .max_height(260.0)
             .auto_shrink([false, true])
@@ -704,6 +842,12 @@ impl eframe::App for BatchApp {
             .show(ctx, |ui| {
                 if let Status::Finished(results) = &self.status {
                     self.finished_ui(ui, ctx, results);
+                } else if let Status::Working {
+                    outcomes, progress, ..
+                } = &self.status
+                {
+                    let done = outcomes.lock().map(|o| o.clone()).unwrap_or_default();
+                    self.working_ui(ui, &done, progress);
                 } else {
                     self.form_ui(ui, ctx);
                 }

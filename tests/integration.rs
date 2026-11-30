@@ -29,6 +29,7 @@ fn opts() -> EncryptOptions {
         force: false,
         recovery: false,
         compression: Compression::Never,
+        progress: Default::default(),
     }
 }
 
@@ -1403,6 +1404,19 @@ mod compression {
     }
 
     #[test]
+    fn inspect_reports_compression_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = encrypt_bytes(dir.path(), &text(300_000), &auto());
+        let info = radlock::inspect(&enc).unwrap();
+        assert!(info.compressed);
+        assert_eq!(info.size, fs::metadata(&enc).unwrap().len());
+
+        fs::remove_file(&enc).unwrap();
+        let plain = encrypt_bytes(dir.path(), &noise(10_000), &auto());
+        assert!(!radlock::inspect(&plain).unwrap().compressed);
+    }
+
+    #[test]
     fn noise_and_tiny_files_are_not_compressed() {
         let dir = tempfile::tempdir().unwrap();
         for original in [noise(300_000), b"hi".to_vec(), Vec::new()] {
@@ -1555,5 +1569,89 @@ mod overwrite_before_delete {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left, ["Photos.radlock"]);
+    }
+}
+
+mod progress {
+    use super::*;
+    use radlock::{Progress, Stage};
+
+    #[test]
+    fn encrypting_counts_the_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(50_000)).unwrap();
+        let p = Progress::new();
+        let o = EncryptOptions {
+            progress: p.clone(),
+            ..opts()
+        };
+        encrypt_path(&plain, None, &pw(), &o).unwrap();
+        assert_eq!((p.stage(), p.fraction()), (Stage::Encrypting, Some(1.0)));
+    }
+
+    #[test]
+    fn folders_count_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("f");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("a"), data(20_000)).unwrap();
+        fs::write(folder.join("sub/b"), data(30_000)).unwrap();
+        let p = Progress::new();
+        let o = EncryptOptions {
+            progress: p.clone(),
+            ..opts()
+        };
+        encrypt_path(&folder, None, &pw(), &o).unwrap();
+        // The archive adds headers, so it reaches the end (and stops there).
+        assert_eq!(p.fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn decrypt_and_verify_read_the_whole_file() {
+        for o in [opts(), ropts()] {
+            let dir = tempfile::tempdir().unwrap();
+            let plain = dir.path().join("a.bin");
+            fs::write(&plain, data(50_000)).unwrap();
+            let enc = encrypt_path(&plain, None, &pw(), &o).unwrap();
+
+            let p = Progress::new();
+            radlock::verify_with_progress(&enc, &pw(), &p).unwrap();
+            assert_eq!(p.stage(), Stage::Checking);
+            assert!(p.fraction().unwrap() > 0.95, "{:?}", p.fraction());
+
+            let p = Progress::new();
+            let out = dir.path().join("out.bin");
+            radlock::decrypt_with_progress(&enc, Some(&out), &pw(), false, &p).unwrap();
+            assert_eq!(p.stage(), Stage::Decrypting);
+            assert!(p.fraction().unwrap() > 0.95, "{:?}", p.fraction());
+        }
+    }
+
+    #[test]
+    fn a_wrong_password_never_starts_decrypting() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(1000)).unwrap();
+        let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
+        let p = Progress::new();
+        let wrong = Credentials::password(b"nope");
+        assert!(radlock::verify_with_progress(&enc, &wrong, &p).is_err());
+        assert_eq!((p.stage(), p.fraction()), (Stage::Preparing, None));
+    }
+
+    #[test]
+    fn encrypt_and_delete_ends_on_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(10_000)).unwrap();
+        let p = Progress::new();
+        let o = EncryptOptions {
+            progress: p.clone(),
+            ..opts()
+        };
+        radlock::encrypt_and_delete(&plain, None, &pw(), &o).unwrap();
+        assert_eq!(p.stage(), Stage::Deleting);
+        assert!(!plain.exists());
     }
 }

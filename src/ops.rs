@@ -7,6 +7,7 @@ use crate::header::{
     read_header, AnyHeader, Header, KdfParams, PayloadKind, COPY_FOOTER_LEN, COPY_MAGIC,
 };
 use crate::keys::{self, Credentials, Key};
+use crate::progress::{Counted, Progress, Stage};
 use crate::recovery::{read_exact_at, ParityWriter, RecoveringReader};
 use crate::stream::{DecryptReader, EncryptWriter};
 use crate::wipe;
@@ -30,6 +31,9 @@ pub struct EncryptOptions {
     pub recovery: bool,
     /// Compress before encrypting. `Auto` (the default) decides from a sample.
     pub compression: Compression,
+    /// Reports how far encrypting (and, for the `_and_delete` functions and
+    /// [`relock_folder`], checking and deleting) has got.
+    pub progress: Progress,
 }
 
 impl Default for EncryptOptions {
@@ -40,6 +44,7 @@ impl Default for EncryptOptions {
             force: false,
             recovery: false,
             compression: Compression::Auto,
+            progress: Progress::new(),
         }
     }
 }
@@ -87,6 +92,28 @@ impl Source<'_> {
             Source::Folder(_) | Source::Items(_) => PayloadKind::Folder,
         }
     }
+
+    /// Roughly how many bytes [`copy_source`] will write, for progress.
+    fn size(&self) -> u64 {
+        match self {
+            Source::File(p) | Source::Folder(p) => tree_size(p),
+            Source::Items(items) => items.iter().map(|p| tree_size(p)).sum(),
+        }
+    }
+}
+
+/// The size of a file, or of every file under a folder (links aren't followed, and
+/// anything unreadable counts as 0: this is only for a progress bar).
+fn tree_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|e| tree_size(&e.path())).sum())
+        .unwrap_or(0)
 }
 
 /// Refuses an output inside a folder being archived (it would archive itself).
@@ -193,7 +220,7 @@ pub fn encrypt_items_and_delete(
             ..opts.clone()
         };
         encrypt_items(items, &tmp_enc, creds, &o)?;
-        verify_path(&tmp_enc, creds)?;
+        verify_with_progress(&tmp_enc, creds, &opts.progress)?;
         fs::rename(&tmp_enc, output)?;
         Ok(())
     })();
@@ -201,6 +228,7 @@ pub fn encrypt_items_and_delete(
         let _ = fs::remove_file(&tmp_enc);
         return Err(e);
     }
+    opts.progress.begin(Stage::Deleting, 0);
     let failed: Vec<String> = items
         .iter()
         .filter(|item| {
@@ -232,6 +260,8 @@ fn encrypt_source(
 ) -> Result<PathBuf> {
     let kind = source.kind();
     let out_dir = parent_dir(&output);
+    let progress = &opts.progress;
+    progress.begin(Stage::Preparing, 0);
     let compressed = match opts.compression {
         Compression::Auto => compress::worth_compressing(&sample(&source)?)?,
         Compression::Never => false,
@@ -255,6 +285,7 @@ fn encrypt_source(
         .prefix(".radlock-")
         .suffix(".tmp")
         .tempfile_in(out_dir)?;
+    progress.begin(Stage::Encrypting, source.size());
     let header_bytes = header.to_bytes();
     let mut sink = BufWriter::new(tmp.as_file());
     sink.write_all(&header_bytes)?;
@@ -263,7 +294,7 @@ fn encrypt_source(
         let parity = ParityWriter::new(sink, chunk)?;
         let writer = EncryptWriter::new(parity, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        let mut sink = write_payload(writer, &source, compressed)?.finish()?;
+        let mut sink = write_payload(writer, &source, compressed, progress)?.finish()?;
         // Copy of the header at the end, then its length and a marker, so a damaged
         // header can be recovered.
         sink.write_all(&header_bytes)?;
@@ -273,7 +304,7 @@ fn encrypt_source(
     } else {
         let writer = EncryptWriter::new(sink, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        write_payload(writer, &source, compressed)?.flush()?;
+        write_payload(writer, &source, compressed, progress)?.flush()?;
     }
     tmp.as_file().sync_all()?;
 
@@ -328,13 +359,15 @@ fn write_payload<W: Write>(
     mut writer: EncryptWriter<W>,
     source: &Source<'_>,
     compressed: bool,
+    progress: &Progress,
 ) -> Result<W> {
+    // Counted before compressing, so progress is in bytes of the original.
     if compressed {
         let mut z = compress::encoder(writer)?;
-        copy_source(&mut z, source)?;
+        copy_source(&mut Counted::new(&mut z, progress.clone()), source)?;
         writer = z.finish()?;
     } else {
-        copy_source(&mut writer, source)?;
+        copy_source(&mut Counted::new(&mut writer, progress.clone()), source)?;
     }
     Ok(writer.finish()?)
 }
@@ -423,7 +456,7 @@ fn unlock_v2(opened: &Opened, h: &Header, creds: &Credentials) -> Result<(Header
 
 /// A verifying reader over a file's decrypted contents.
 enum Body {
-    Plain(DecryptReader<BufReader<File>>),
+    Plain(DecryptReader<Counted<BufReader<File>>>),
     Recovering(RecoveringReader),
 }
 
@@ -513,23 +546,40 @@ impl Payload {
 
 /// Unlocks the payload: runs the KDF and returns a verifying (and, if needed,
 /// decompressing) reader, plus whether the header copy had to be used.
-fn body_reader(opened: Opened, creds: &Credentials) -> Result<(Payload, bool)> {
+///
+/// Progress: `Preparing` while the key is derived, then `stage` over the file's bytes.
+fn body_reader(
+    opened: Opened,
+    creds: &Credentials,
+    progress: &Progress,
+    stage: Stage,
+) -> Result<(Payload, bool)> {
     let compressed = opened.header.compressed();
-    let (body, used_copy) = raw_body_reader(opened, creds)?;
+    let (body, used_copy) = raw_body_reader(opened, creds, progress, stage)?;
     Ok((Payload::new(body, compressed)?, used_copy))
 }
 
-fn raw_body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> {
+fn raw_body_reader(
+    opened: Opened,
+    creds: &Credentials,
+    progress: &Progress,
+    stage: Stage,
+) -> Result<(Body, bool)> {
+    progress.begin(Stage::Preparing, 0);
     match &opened.header {
         AnyHeader::V1(h, raw) => {
             let key = creds.v1_key(&h.kdf, &h.salt)?;
-            let r = DecryptReader::new(opened.src, &key, &h.nonce_prefix, raw, h.chunk_size)?;
+            progress.begin(stage, opened.file_len);
+            let src = Counted::new(opened.src, progress.clone());
+            let r = DecryptReader::new(src, &key, &h.nonce_prefix, raw, h.chunk_size)?;
             Ok((Body::Plain(r), false))
         }
         AnyHeader::V2(h) if !h.recovery => {
             let (_, key) = keys::unlock(creds, h)?;
             let fixed = h.fixed_bytes();
-            let r = DecryptReader::new(opened.src, &key, &h.nonce_prefix, &fixed, h.chunk_size)?;
+            progress.begin(stage, opened.file_len);
+            let src = Counted::new(opened.src, progress.clone());
+            let r = DecryptReader::new(src, &key, &h.nonce_prefix, &fixed, h.chunk_size)?;
             Ok((Body::Plain(r), false))
         }
         AnyHeader::V2(h) => {
@@ -547,7 +597,9 @@ fn raw_body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> 
                 &h.nonce_prefix,
                 &h.fixed_bytes(),
                 h.chunk_size,
-            )?;
+            )?
+            .with_progress(progress.clone());
+            progress.begin(stage, body_len);
             Ok((Body::Recovering(r), used_copy))
         }
     }
@@ -560,6 +612,10 @@ pub struct FileInfo {
     pub needs_keyfile: bool,
     /// The file carries recovery data.
     pub recovery: bool,
+    /// The contents were compressed before encrypting.
+    pub compressed: bool,
+    /// The size of the encrypted file, in bytes.
+    pub size: u64,
 }
 
 /// Reads `input`'s header (no password needed).
@@ -569,6 +625,8 @@ pub fn inspect(input: &Path) -> Result<FileInfo> {
         kind: opened.header.kind(),
         needs_keyfile: opened.header.needs_keyfile(),
         recovery: matches!(&opened.header, AnyHeader::V2(h) if h.recovery),
+        compressed: opened.header.compressed(),
+        size: opened.file_len,
     })
 }
 
@@ -626,6 +684,17 @@ pub fn decrypt(
     creds: &Credentials,
     force: bool,
 ) -> Result<Decrypted> {
+    decrypt_with_progress(input, output, creds, force, &Progress::new())
+}
+
+/// Like [`decrypt`], reporting how far it has got to `progress`.
+pub fn decrypt_with_progress(
+    input: &Path,
+    output: Option<&Path>,
+    creds: &Credentials,
+    force: bool,
+    progress: &Progress,
+) -> Result<Decrypted> {
     let output = match output {
         Some(o) => o.to_path_buf(),
         None => default_decrypt_output(input)?,
@@ -640,7 +709,8 @@ pub fn decrypt(
         }
     }
 
-    let (mut reader, used_header_copy) = body_reader(opened, creds)?;
+    let (mut reader, used_header_copy) =
+        body_reader(opened, creds, progress, Stage::Decrypting)?;
     let out_dir = parent_dir(&output);
 
     match kind {
@@ -718,7 +788,17 @@ impl Verified {
 /// writing anything. For files with recovery data, also reports damage that decrypting
 /// would repair (the file itself is not changed).
 pub fn verify(input: &Path, creds: &Credentials) -> Result<Verified> {
-    let (mut reader, used_header_copy) = body_reader(open_encrypted(input)?, creds)?;
+    verify_with_progress(input, creds, &Progress::new())
+}
+
+/// Like [`verify`], reporting how far it has got to `progress`.
+pub fn verify_with_progress(
+    input: &Path,
+    creds: &Credentials,
+    progress: &Progress,
+) -> Result<Verified> {
+    let (mut reader, used_header_copy) =
+        body_reader(open_encrypted(input)?, creds, progress, Stage::Checking)?;
     if let Payload::Zstd(_) = reader {
         // Decompress too: the compressed stream itself must be well-formed.
         if let Err(e) = io::copy(&mut reader, &mut io::sink()) {
@@ -966,7 +1046,7 @@ pub fn encrypt_and_delete(
             ..opts.clone()
         };
         encrypt_path(input, Some(&tmp_enc), creds, &o)?;
-        verify_path(&tmp_enc, creds)?;
+        verify_with_progress(&tmp_enc, creds, &opts.progress)?;
         fs::rename(&tmp_enc, &output)?;
         Ok(())
     })();
@@ -974,6 +1054,7 @@ pub fn encrypt_and_delete(
         let _ = fs::remove_file(&tmp_enc);
         return Err(e);
     }
+    opts.progress.begin(Stage::Deleting, 0);
     wipe::wipe_file(input).map_err(|e| {
         Error::Usage(format!(
             "encrypted to {}, but could not delete the original {} ({e})",
@@ -1057,7 +1138,7 @@ pub fn relock_folder(
             ..opts.clone()
         };
         encrypt_path(&staging, Some(&tmp_enc), creds, &opts)?;
-        verify_path(&tmp_enc, creds)?;
+        verify_with_progress(&tmp_enc, creds, &opts.progress)?;
         fs::rename(&tmp_enc, enc_path)?;
         Ok(())
     })();
@@ -1073,6 +1154,7 @@ pub fn relock_folder(
         return Err(e);
     }
 
+    opts.progress.begin(Stage::Deleting, 0);
     wipe::wipe_tree(&staging).map_err(|e| {
         Error::Usage(format!(
             "folder was encrypted to {}, but the decrypted copy could not be fully \

@@ -20,6 +20,7 @@ include = [
     "assets/radlock-folder.ico",
     "assets/icon.png",
     "assets/eff_large_wordlist.txt",
+    "assets/fonts/*",
     "README.md",
     "LICENSE",
 ]

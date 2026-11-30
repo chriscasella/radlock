@@ -750,3 +750,8 @@ request, and describe security-relevant changes carefully.
 The passphrase wordlist is the [EFF large wordlist](https://www.eff.org/dice) by the
 Electronic Frontier Foundation, used under
 [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).
+
+The window uses the [Geist](https://github.com/vercel/geist-font) and
+[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) fonts, under the
+[SIL Open Font License 1.1](assets/fonts/Geist-OFL.txt) (licence files in
+[assets/fonts](assets/fonts)).
