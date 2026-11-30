@@ -53,6 +53,8 @@ pub struct BatchApp {
     focus_requested: bool,
     /// Decrypting: "Test all" was clicked, so files are only checked, not decrypted.
     testing: bool,
+    /// The password was filled in by Suggest and hasn't been edited since.
+    suggested: bool,
     status: Status,
 }
 
@@ -91,6 +93,7 @@ impl BatchApp {
             archive_name,
             focus_requested: false,
             testing: false,
+            suggested: false,
             status: Status::Idle,
         }
     }
@@ -368,7 +371,18 @@ impl BatchApp {
                 ui.add_space(6.0);
             }
 
-            label_with_toggle(ui, "Password", &mut self.show_password);
+            if self.action == Action::Encrypt {
+                if new_password_label(ui, "Password", Some(&mut self.show_password)) {
+                    if let Some(p) = suggested_passphrase() {
+                        self.password = p.clone();
+                        self.confirm = p;
+                        self.show_password = true;
+                        self.suggested = true;
+                    }
+                }
+            } else {
+                label_with_toggle(ui, "Password", &mut self.show_password);
+            }
             let hint = match self.action {
                 Action::Encrypt => "Choose a password",
                 Action::Decrypt => "Enter the password",
@@ -381,6 +395,9 @@ impl BatchApp {
             if !self.focus_requested {
                 pw.request_focus();
                 self.focus_requested = true;
+            }
+            if pw.changed() {
+                self.suggested = false;
             }
             let mut enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if self.action == Action::Encrypt {
@@ -399,6 +416,9 @@ impl BatchApp {
                     enter = false;
                 }
                 enter |= c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if self.suggested {
+                    suggested_note(ui);
+                }
             }
             submit |= enter;
 

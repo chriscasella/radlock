@@ -72,6 +72,15 @@ pub enum Command {
         #[arg(long)]
         remove_keyfile: bool,
     },
+    /// Print a random passphrase (words from the EFF large wordlist) to use as a
+    /// password. Save it in your password manager.
+    Passphrase {
+        /// Number of words (each adds about 12.9 bits; 6 is about 77 bits)
+        #[arg(long, default_value_t = radlock::passphrase::DEFAULT_WORDS as u8,
+              value_parser = clap::value_parser!(u8).range(
+                  radlock::passphrase::MIN_WORDS as i64..=radlock::passphrase::MAX_WORDS as i64))]
+        words: u8,
+    },
     /// Add "Encrypt/Decrypt with Radlock" to the Explorer right-click menu
     #[cfg(windows)]
     InstallMenu,

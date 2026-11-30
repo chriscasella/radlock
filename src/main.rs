@@ -163,6 +163,16 @@ fn run(cli: Cli) -> Result<()> {
                 if new.has_keyfile() { " (keyfile required)" } else { "" }
             );
         }
+        Command::Passphrase { words } => {
+            let words = words as usize;
+            let p = radlock::passphrase::generate(words)?;
+            // The passphrase goes to stdout (so it can be piped); the note to stderr.
+            println!("{}", p.as_str());
+            eprintln!(
+                "{words} words, about {:.0} bits. Save it in your password manager.",
+                radlock::passphrase::entropy_bits(words).floor()
+            );
+        }
         #[cfg(windows)]
         Command::InstallMenu => {
             use radlock::shell::Menu;

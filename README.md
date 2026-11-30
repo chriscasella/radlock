@@ -167,7 +167,9 @@ be fully undone with [`uninstall-menu`](#uninstalling).
 
 1. Right-click the file or folder → **Encrypt with Radlock**.
 2. Enter a password twice. Click **Show** if you want to see what you're typing. The
-   strength bar is a rough guide: longer is better.
+   strength bar is a rough guide: longer is better. Or click **Suggest** for a random
+   six-word passphrase (about 77 bits, e.g. `impart-stuffy-exit-petty-amaze-expiring`),
+   and save it in your password manager before encrypting.
 3. Optionally:
    - tick **Also require a keyfile** and choose a file (see [Keyfiles](#keyfiles));
    - tick **Add recovery data** for files you're archiving on less reliable storage
@@ -320,6 +322,7 @@ radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original] [--
 radlock decrypt <file.radlock>       [-o <output>] [--force] [--keyfile <file>]
 radlock change-password <file.radlock> [--keyfile <current>] [--new-keyfile <file> | --remove-keyfile]
 radlock verify <file.radlock>        [--keyfile <file>]
+radlock passphrase [--words N]       # print a random passphrase (default 6 words)
 radlock install-menu             # Windows: add Explorer integration
 radlock uninstall-menu           # Windows: remove it
 ```
@@ -345,6 +348,9 @@ radlock change-password taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
 
 # Check a file opens and is intact, without writing anything
 radlock verify Journal.radlock
+
+# Get a random passphrase to use as the password
+radlock passphrase
 ```
 
 | Flag | Meaning |
@@ -677,14 +683,15 @@ src/
 ├── stream.rs     chunked streaming encryption (STREAM)
 ├── recovery.rs   recovery data: Reed-Solomon parity, repairing reader
 ├── archive.rs    folder packing and hardened unpacking (tar)
-├── ops.rs        encrypt / decrypt / change password / relock / delete-original
+├── ops.rs        encrypt / decrypt / verify / change password / relock / delete-original
+├── passphrase.rs random passphrases (EFF large wordlist)
 ├── shell.rs      Windows Explorer integration
 ├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types
 ├── bin/gui.rs    password window (egui)
 └── bin/gui/batch.rs  window for several items at once
 shell-ext/        radlock_shell.dll: Windows 11 menu commands and the .radlock icon handler
-assets/           icons and the script that generates them
+assets/           icons, the script that generates them, and the passphrase wordlist
 tests/            integration tests (tests/fixtures: version 1 sample files)
 ```
 
@@ -713,3 +720,7 @@ request, and describe security-relevant changes carefully.
 ## License
 
 [MIT](LICENSE) © 2026 Chris Casella
+
+The passphrase wordlist is the [EFF large wordlist](https://www.eff.org/dice) by the
+Electronic Frontier Foundation, used under
+[CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).

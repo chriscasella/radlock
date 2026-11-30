@@ -311,6 +311,42 @@ fn label_with_toggle(ui: &mut Ui, label: &str, shown: &mut bool) {
     });
 }
 
+/// Label row for choosing a new password: "Suggest" (a random passphrase) and, if
+/// `shown` is given, Show/Hide. Returns true when Suggest was clicked.
+fn new_password_label(ui: &mut Ui, label: &str, shown: Option<&mut bool>) -> bool {
+    let mut suggest = false;
+    ui.horizontal(|ui| {
+        field_label(ui, label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(shown) = shown {
+                if link_button(ui, if *shown { "Hide" } else { "Show" }).clicked() {
+                    *shown = !*shown;
+                }
+                ui.label(RichText::new("\u{00b7}").small().color(palette::TEXT_FAINT));
+            }
+            suggest = link_button(ui, "Suggest")
+                .on_hover_text("Fill in a random passphrase of six words")
+                .clicked();
+        });
+    });
+    suggest
+}
+
+/// A fresh random passphrase for the password fields, or None if the system's random
+/// number generator failed (practically never; the user can still type one).
+fn suggested_passphrase() -> Option<Zeroizing<String>> {
+    radlock::passphrase::generate(radlock::passphrase::DEFAULT_WORDS).ok()
+}
+
+/// Shown under the fields after Suggest, until the password is edited.
+fn suggested_note(ui: &mut Ui) {
+    ui.label(
+        RichText::new("Random passphrase. Save it in your password manager first: it can't be recovered.")
+            .small()
+            .color(palette::WARN),
+    );
+}
+
 /// A keyfile chooser: the chosen file's name, Clear, and Browse… (files can also be
 /// dropped onto the window).
 fn keyfile_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) {
@@ -631,6 +667,8 @@ struct App {
     allow_close: bool,
     stage: Stage,
     test: TestState,
+    /// The new password was filled in by Suggest and hasn't been edited since.
+    suggested: bool,
 }
 
 impl App {
@@ -664,6 +702,7 @@ impl App {
             allow_close: false,
             stage: Stage::Form(FormStatus::Idle),
             test: TestState::Idle,
+            suggested: false,
         }
     }
 
@@ -1000,7 +1039,18 @@ impl App {
         let mut submit = false;
 
         ui.add_enabled_ui(!working, |ui| {
-            label_with_toggle(ui, "Password", &mut self.show_password);
+            if self.action == Action::Encrypt {
+                if new_password_label(ui, "Password", Some(&mut self.show_password)) {
+                    if let Some(p) = suggested_passphrase() {
+                        self.password = p.clone();
+                        self.confirm = p;
+                        self.show_password = true;
+                        self.suggested = true;
+                    }
+                }
+            } else {
+                label_with_toggle(ui, "Password", &mut self.show_password);
+            }
             let hint = match self.action {
                 Action::Encrypt => "Choose a password",
                 Action::Decrypt => "Enter the password",
@@ -1017,6 +1067,7 @@ impl App {
             if pw.changed() {
                 // A test result is about the password it was run with.
                 self.test = TestState::Idle;
+                self.suggested = false;
             }
             let mut enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
@@ -1044,6 +1095,9 @@ impl App {
                         ("Passwords don't match", palette::DANGER)
                     };
                     ui.label(RichText::new(text).small().color(color));
+                }
+                if self.suggested {
+                    suggested_note(ui);
                 }
             }
             submit |= enter;
@@ -1227,12 +1281,22 @@ impl App {
             }
 
             ui.add_space(8.0);
-            field_label(ui, "New password");
+            if new_password_label(ui, "New password", None) {
+                if let Some(p) = suggested_passphrase() {
+                    self.new_password = p.clone();
+                    self.new_confirm = p;
+                    self.show_password = true;
+                    self.suggested = true;
+                }
+            }
             let new = ui.add(password_field(
                 &mut self.new_password,
                 !self.show_password,
                 "Choose a new password",
             ));
+            if new.changed() {
+                self.suggested = false;
+            }
             if !self.new_password.is_empty() {
                 strength_meter(ui, &self.new_password);
             }
@@ -1254,6 +1318,9 @@ impl App {
                     ("Passwords don't match", palette::DANGER)
                 };
                 ui.label(RichText::new(text).small().color(color));
+            }
+            if self.suggested {
+                suggested_note(ui);
             }
 
             ui.add_space(6.0);
@@ -1845,6 +1912,19 @@ impl eframe::App for Setup {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_passphrases_rate_strong() {
+        for _ in 0..50 {
+            let p = suggested_passphrase().unwrap();
+            assert_eq!(password_strength(&p).1, "Strong", "{}", p.as_str());
         }
     }
 }
