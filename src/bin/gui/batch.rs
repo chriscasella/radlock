@@ -57,6 +57,11 @@ pub struct BatchApp {
     suggested: bool,
     /// Encrypting: why overwriting the originals may not erase every copy.
     storage_note: Option<&'static str>,
+    /// Encrypting: "More options" (keyfile, recovery data) is expanded.
+    more_open: bool,
+    /// Decrypting: outputs that already exist, found when the window opens (folders
+    /// aren't listed: they're never replaced, they get a free name instead).
+    existing_decrypt_outputs: Vec<PathBuf>,
     status: Status,
 }
 
@@ -81,6 +86,16 @@ impl BatchApp {
         let storage_note = (action == Action::Encrypt)
             .then(|| radlock::wipe::storage_note(&items[0]))
             .flatten();
+        let existing_decrypt_outputs = if action == Action::Decrypt {
+            items
+                .iter()
+                .filter(|p| inspect(p).is_ok_and(|i| i.kind == PayloadKind::File))
+                .filter_map(|p| radlock::ops::default_decrypt_output(p).ok())
+                .filter(|o| o.exists())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             logo,
             action,
@@ -100,6 +115,8 @@ impl BatchApp {
             testing: false,
             suggested: false,
             storage_note,
+            more_open: false,
+            existing_decrypt_outputs,
             status: Status::Idle,
         }
     }
@@ -117,6 +134,27 @@ impl BatchApp {
             self.archive_name.trim(),
             radlock::ops::EXTENSION
         ))
+    }
+
+    /// Outputs that are already there and would be replaced if "Replace them" is ticked.
+    fn existing_outputs(&self) -> Vec<PathBuf> {
+        match (self.action, self.combine) {
+            (Action::Encrypt, Combine::OneArchive) => {
+                let p = self.archive_path();
+                if p.exists() {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            }
+            (Action::Encrypt, Combine::Separately) => self
+                .items
+                .iter()
+                .filter_map(|p| radlock::ops::default_encrypt_output(p).ok())
+                .filter(|o| o.exists())
+                .collect(),
+            (Action::Decrypt, _) => self.existing_decrypt_outputs.clone(),
+        }
     }
 
     fn wants_keyfile(&self) -> bool {
@@ -159,8 +197,8 @@ impl BatchApp {
             }
             if self.archive_path().exists() && !self.overwrite {
                 return Some(format!(
-                    "{}.radlock already exists here; tick Overwrite to replace it",
-                    name
+                    "{name}.radlock already exists here; tick \u{201c}Replace it\u{201d} to \
+                     overwrite it"
                 ));
             }
         }
@@ -437,24 +475,25 @@ impl BatchApp {
             }
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            if self.action == Action::Encrypt {
-                checkbox(ui, &mut self.use_keyfile, "Also require a keyfile");
-                if self.use_keyfile {
-                    keyfile_row(ui, "Keyfile", &mut self.keyfile);
-                    keyfile_warning(ui);
-                    ui.add_space(2.0);
+            match self.existing_outputs().as_slice() {
+                [] => {}
+                [one] => replace_existing(ui, one, &mut self.overwrite),
+                many => {
+                    let names: Vec<String> =
+                        many.iter().take(3).map(|p| display_name(p)).collect();
+                    let more = if many.len() > 3 { ", \u{2026}" } else { "" };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of the results already exist here ({}{more}).",
+                            many.len(),
+                            names.join(", ")
+                        ))
+                        .small()
+                        .color(palette::WARN),
+                    );
+                    checkbox(ui, &mut self.overwrite, "Replace them");
                 }
-                checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
-                    "About 6% larger. Lets Radlock repair small damage, like a few bad \
-                     sectors.",
-                );
             }
-            checkbox(
-                ui,
-                &mut self.overwrite,
-                "Overwrite outputs that already exist",
-            )
-            .on_hover_text("Existing folders are never replaced; they get a new name.");
             if self.action == Action::Encrypt {
                 checkbox(
                     ui,
@@ -465,6 +504,32 @@ impl BatchApp {
                     "Each only after its encrypted copy is written and verified. The \
                      originals are overwritten, then deleted. Permanent: skips the Recycle Bin.",
                 );
+
+                let mut active = Vec::new();
+                if self.use_keyfile {
+                    active.push("keyfile");
+                }
+                if self.recovery {
+                    active.push("recovery data");
+                }
+                ui.add_space(2.0);
+                if more_options_toggle(ui, self.more_open, &active) {
+                    self.more_open = !self.more_open;
+                }
+                if self.more_open {
+                    ui.indent("more_options", |ui| {
+                        checkbox(ui, &mut self.use_keyfile, "Also require a keyfile");
+                        if self.use_keyfile {
+                            keyfile_row(ui, "Keyfile", &mut self.keyfile);
+                            keyfile_warning(ui);
+                            ui.add_space(2.0);
+                        }
+                        checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
+                            "About 6% larger. Lets Radlock repair small damage, like a \
+                             few bad sectors.",
+                        );
+                    });
+                }
             }
         });
 
@@ -484,7 +549,8 @@ impl BatchApp {
         }
         let problem = self.validation_error();
         if let Some(p) = &problem {
-            if p.as_str() == KEYFILE_INSIDE_TARGET || p.ends_with("tick Overwrite to replace it") {
+            // Shown even when "More options" is collapsed: it blocks encrypting.
+            if p.as_str() == KEYFILE_INSIDE_TARGET {
                 error_note(ui, p);
             }
         }
@@ -614,6 +680,7 @@ impl BatchApp {
             Action::Encrypt => {
                 self.use_keyfile = true;
                 self.keyfile = Some(path);
+                self.more_open = true;
             }
             Action::Decrypt if self.keyfile_required => self.keyfile = Some(path),
             Action::Decrypt => {}

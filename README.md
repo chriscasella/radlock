@@ -174,11 +174,12 @@ be fully undone with [`uninstall-menu`](#uninstalling).
    strength bar is a rough guide: longer is better. Or click **Suggest** for a random
    six-word passphrase (about 77 bits, e.g. `impart-stuffy-exit-petty-amaze-expiring`),
    and save it in your password manager before encrypting.
-3. Optionally:
+3. Optionally tick **Delete the original after encrypting**. Under **More options**:
    - tick **Also require a keyfile** and choose a file (see [Keyfiles](#keyfiles));
    - tick **Add recovery data** for files you're archiving on less reliable storage
-     (see [Recovery data](#recovery-data));
-   - tick **Delete the original after encrypting**.
+     (see [Recovery data](#recovery-data)).
+
+   When More options is closed, it lists whichever of these are switched on.
 4. Click **Encrypt**.
 
 You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next to the
@@ -306,7 +307,8 @@ The technical details are under [Recovery data layout](#recovery-data-layout).
 | Option | What it does |
 |--------|--------------|
 | Show / Hide | Reveals or hides what you've typed |
-| Overwrite output if it already exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
+| Replace it | Shown only when the output already exists: replace that file. Existing *folders* are never replaced; a decrypted folder gets a free name like `Photos (2)` instead. |
+| More options | (Encrypt window) Holds the keyfile and recovery data options. When closed, it lists the ones that are on. |
 | Delete the original after encrypting | Remove the original after the encrypted copy is verified. It's overwritten first, then deleted, skipping the Recycle Bin. |
 | Also require a keyfile | Decrypting will need this exact file as well as the password. See [Keyfiles](#keyfiles). |
 | Add recovery data | About 6% larger; small damage can be repaired when decrypting. See [Recovery data](#recovery-data). |
@@ -630,7 +632,7 @@ The file uses a feature from a newer version of Radlock, such as compression (ad
 
 **"Output already exists"**
 There's already a file where Radlock wants to write, often the original sitting next
-to the `.radlock`. Tick **Overwrite output if it already exists**, move the existing
+to the `.radlock`. Tick **Replace it** (shown under the password), move the existing
 file, or pick a different output with `-o`. In the window, an existing *folder* is
 never replaced: Radlock picks a free name like `Photos (2)` instead. On the command
 line, choose another location with `-o`.

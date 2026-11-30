@@ -347,6 +347,41 @@ fn suggested_note(ui: &mut Ui) {
     );
 }
 
+/// The "More options" toggle. When closed, it lists what's switched on inside, so a
+/// setting is never hidden. Returns true when clicked.
+fn more_options_toggle(ui: &mut Ui, open: bool, active: &[&str]) -> bool {
+    let mut text = "More options".to_string();
+    if !open && !active.is_empty() {
+        text.push_str(&format!(" \u{00b7} {}", active.join(", ")));
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        // egui's own collapsing arrow: drawn, so it doesn't depend on the font.
+        let (_, icon) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+        egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+        let label = ui.add(
+            egui::Button::new(RichText::new(text).color(palette::TEXT_DIM))
+                .frame(false)
+                .min_size(egui::vec2(0.0, 22.0)),
+        );
+        icon.clicked() || label.clicked()
+    })
+    .inner
+}
+
+/// Shown only when the output already exists: says so, with the checkbox to replace it.
+fn replace_existing(ui: &mut Ui, existing: &Path, replace: &mut bool) {
+    ui.label(
+        RichText::new(format!(
+            "A file named \u{201c}{}\u{201d} already exists here.",
+            display_name(existing)
+        ))
+        .small()
+        .color(palette::WARN),
+    );
+    checkbox(ui, replace, "Replace it");
+}
+
 /// A keyfile chooser: the chosen file's name, Clear, and Browse… (files can also be
 /// dropped onto the window).
 fn keyfile_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) {
@@ -403,8 +438,8 @@ fn friendly_error(e: &Error) -> String {
             display_name(path)
         ),
         Error::OutputExists(path) => format!(
-            "\u{201c}{}\u{201d} already exists in this folder. Tick \u{201c}Overwrite \
-             output if it already exists\u{201d} to replace it.",
+            "\u{201c}{}\u{201d} already exists in this folder. Tick \u{201c}Replace \
+             it\u{201d} to overwrite it.",
             display_name(path)
         ),
         other => other.to_string(),
@@ -672,6 +707,8 @@ struct App {
     /// Encrypting: why overwriting the original may not erase every copy (SSD, cloud
     /// folder), worked out once when the window opens.
     storage_note: Option<&'static str>,
+    /// Encrypting: "More options" (keyfile, recovery data) is expanded.
+    more_open: bool,
 }
 
 impl App {
@@ -708,6 +745,7 @@ impl App {
             storage_note: (action == Action::Encrypt)
                 .then(|| radlock::wipe::storage_note(&target))
                 .flatten(),
+            more_open: false,
             target,
         }
     }
@@ -1114,46 +1152,27 @@ impl App {
 
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            if self.action == Action::Encrypt {
-                checkbox(ui, &mut self.use_keyfile, "Also require a keyfile").on_hover_text(
-                    "Any file (a photo, a document, a file on a USB stick). Both the \
-                     password and that exact file will be needed to decrypt.",
-                );
-                if self.use_keyfile {
-                    keyfile_row(ui, "Keyfile", &mut self.keyfile);
-                    if self.validation_error() == Some(KEYFILE_INSIDE_TARGET) {
-                        error_note(ui, KEYFILE_INSIDE_TARGET);
-                    }
-                    keyfile_warning(ui);
-                    ui.add_space(2.0);
-                }
-                checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
-                    "About 6% larger. Lets Radlock repair small damage, like a few bad \
-                     sectors on a USB stick or disc, and keeps a backup copy of the \
-                     file's header.",
-                );
-            }
-            if self.decrypts_folder {
+            let output = match self.action {
+                Action::Encrypt => radlock::ops::default_encrypt_output(&self.target),
+                Action::Decrypt => radlock::ops::default_decrypt_output(&self.target),
+            };
+            let existing = output.ok().filter(|o| o.exists());
+            match &existing {
                 // Existing folders are never replaced; say where it will go instead.
-                if let Ok(out) = radlock::ops::default_decrypt_output(&self.target) {
-                    if out.exists() {
-                        ui.label(
-                            RichText::new(format!(
-                                "A folder named \"{}\" already exists here, so this will be                                  decrypted to \"{}\".",
-                                display_name(&out),
-                                display_name(&free_path(&out))
-                            ))
-                            .small()
-                            .color(palette::TEXT_DIM),
-                        );
-                    }
+                Some(out) if self.decrypts_folder => {
+                    ui.label(
+                        RichText::new(format!(
+                            "A folder named \u{201c}{}\u{201d} already exists here, so this \
+                             will be decrypted to \u{201c}{}\u{201d}.",
+                            display_name(out),
+                            display_name(&free_path(out))
+                        ))
+                        .small()
+                        .color(palette::TEXT_DIM),
+                    );
                 }
-            } else {
-                checkbox(
-                    ui,
-                    &mut self.overwrite,
-                    "Overwrite output if it already exists",
-                );
+                Some(out) => replace_existing(ui, out, &mut self.overwrite),
+                None => {}
             }
             if self.action == Action::Encrypt {
                 checkbox(
@@ -1165,6 +1184,42 @@ impl App {
                     "Only after the encrypted copy is written and verified. The original \
                      is overwritten, then deleted. Permanent: skips the Recycle Bin.",
                 );
+
+                let mut active = Vec::new();
+                if self.use_keyfile {
+                    active.push("keyfile");
+                }
+                if self.recovery {
+                    active.push("recovery data");
+                }
+                ui.add_space(2.0);
+                if more_options_toggle(ui, self.more_open, &active) {
+                    self.more_open = !self.more_open;
+                }
+                if self.more_open {
+                    ui.indent("more_options", |ui| {
+                        checkbox(ui, &mut self.use_keyfile, "Also require a keyfile")
+                            .on_hover_text(
+                                "Any file (a photo, a document, a file on a USB stick). \
+                                 Both the password and that exact file will be needed to \
+                                 decrypt.",
+                            );
+                        if self.use_keyfile {
+                            keyfile_row(ui, "Keyfile", &mut self.keyfile);
+                            keyfile_warning(ui);
+                            ui.add_space(2.0);
+                        }
+                        checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
+                            "About 6% larger. Lets Radlock repair small damage, like a few \
+                             bad sectors on a USB stick or disc, and keeps a backup copy of \
+                             the file's header.",
+                        );
+                    });
+                }
+                // Shown even when collapsed: it blocks encrypting.
+                if self.use_keyfile && self.validation_error() == Some(KEYFILE_INSIDE_TARGET) {
+                    error_note(ui, KEYFILE_INSIDE_TARGET);
+                }
             }
         });
 
@@ -1408,6 +1463,7 @@ impl App {
             Mode::Main if self.action == Action::Encrypt => {
                 self.use_keyfile = true;
                 self.keyfile = Some(path);
+                self.more_open = true;
             }
             Mode::Main if self.keyfile_required => self.keyfile = Some(path),
             Mode::Main => {}
