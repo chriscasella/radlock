@@ -22,6 +22,7 @@
 
 use crate::error::{Error, Result};
 use crate::header::{KEY_LEN, NONCE_PREFIX_LEN};
+use crate::progress::Progress;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::XChaCha20Poly1305;
 use std::fs::File;
@@ -263,6 +264,7 @@ pub struct RecoveringReader {
     out_pos: usize,
     failed: bool,
     repaired: usize,
+    progress: Option<Progress>,
 }
 
 impl RecoveringReader {
@@ -290,7 +292,14 @@ impl RecoveringReader {
             out_pos: 0,
             failed: false,
             repaired: 0,
+            progress: None,
         })
+    }
+
+    /// Counts the bytes read (the whole body, recovery data included) into `progress`.
+    pub(crate) fn with_progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     /// True if a group couldn't be repaired (more damage than its parity covers).
@@ -332,6 +341,9 @@ impl RecoveringReader {
     /// Returns which shards (data chunks, then parity) could be read.
     fn read_group(&mut self, offset: u64, shard_lens: &[usize]) -> Vec<bool> {
         let total: usize = shard_lens.iter().sum();
+        if let Some(p) = &self.progress {
+            p.advance(total as u64);
+        }
         self.group.resize(total, 0);
         if read_exact_at(&self.file, offset, &mut self.group).is_ok() {
             return vec![true; shard_lens.len()];

@@ -15,7 +15,8 @@ mod batch;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
     change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
-    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Verified,
+    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Progress, Stage as JobStage,
+    Verified,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -420,6 +421,48 @@ fn footer_status(ui: &mut Ui, text: &str, spinner: bool) {
         }
         ui.label(RichText::new(text).size(13.0).color(palette::TEXT_DIM));
     });
+}
+
+/// What a job is doing, for the footer ("Encrypting", "Checking").
+fn stage_label(stage: JobStage) -> &'static str {
+    match stage {
+        JobStage::Preparing => "Preparing",
+        JobStage::Encrypting => "Encrypting",
+        JobStage::Decrypting => "Decrypting",
+        JobStage::Checking => "Checking",
+        JobStage::Deleting => "Deleting",
+    }
+}
+
+/// A thin bar `width` wide, filled to `fraction`.
+fn progress_bar(ui: &mut Ui, width: f32, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, palette::BORDER);
+    let mut fill = rect;
+    fill.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    p.rect_filled(fill, 3.0, palette::ACCENT_HOVER);
+}
+
+/// The footer's status while a job runs: the stage, a bar and a percentage when the
+/// stage can be measured, a spinner when it can't.
+fn footer_progress(ui: &mut Ui, progress: &Progress) {
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
+    let stage = stage_label(progress.stage());
+    match progress.fraction() {
+        Some(f) => {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(stage).size(13.0).color(palette::TEXT_DIM));
+                progress_bar(ui, 90.0, f);
+                ui.label(
+                    RichText::new(format!("{:.0}%", f * 100.0))
+                        .font(fonts::mono(12.0))
+                        .color(palette::TEXT_DIM),
+                );
+            });
+        }
+        None => footer_status(ui, &format!("{stage}\u{2026}"), true),
+    }
 }
 
 /// Checkbox with a squarer box than the global widget radius.
@@ -959,6 +1002,8 @@ struct Session {
     /// Shown above the session controls (e.g. the file was repaired when opened).
     notice: Vec<String>,
     job: Option<Receiver<Result<(), Error>>>,
+    /// How far Close and Encrypt has got.
+    progress: Progress,
     error: Option<SessionError>,
     /// The user tried to close the window while the folder is still decrypted.
     confirm_close: bool,
@@ -1028,6 +1073,8 @@ struct App {
     storage_note: Option<&'static str>,
     /// Encrypting: "More options" (keyfile, recovery data) is expanded.
     more_open: bool,
+    /// How far the running job (encrypt, decrypt or test) has got.
+    progress: Progress,
 }
 
 impl App {
@@ -1066,6 +1113,7 @@ impl App {
                 .then(|| radlock::wipe::storage_note(&target))
                 .flatten(),
             more_open: false,
+            progress: Progress::new(),
             target,
         }
     }
@@ -1079,10 +1127,12 @@ impl App {
         let target = self.target.clone();
         let password = self.password.clone();
         let keyfile = self.wants_keyfile().then(|| self.keyfile.clone()).flatten();
+        self.progress = Progress::new();
+        let progress = self.progress.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = credentials(&password, keyfile.as_deref())
-                .and_then(|creds| radlock::verify(&target, &creds));
+                .and_then(|creds| radlock::verify_with_progress(&target, &creds, &progress));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -1180,6 +1230,8 @@ impl App {
         let delete_original = self.delete_original;
         let decrypts_folder = self.decrypts_folder;
         let recovery = self.recovery;
+        self.progress = Progress::new();
+        let progress = self.progress.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
@@ -1189,6 +1241,7 @@ impl App {
                         let opts = EncryptOptions {
                             force: overwrite,
                             recovery,
+                            progress,
                             ..Default::default()
                         };
                         let out = if delete_original {
@@ -1201,7 +1254,13 @@ impl App {
                     Action::Decrypt => {
                         let out = radlock::ops::default_decrypt_output(&target)?;
                         let out = if decrypts_folder { free_path(&out) } else { out };
-                        let done = radlock::ops::decrypt(&target, Some(&out), &creds, overwrite)?;
+                        let done = radlock::decrypt_with_progress(
+                            &target,
+                            Some(&out),
+                            &creds,
+                            overwrite,
+                            &progress,
+                        )?;
                         let notes = repair_notes(&done);
                         (done.output, notes)
                     }
@@ -1229,8 +1288,10 @@ impl App {
         let folder = s.folder.clone();
         let enc = s.enc.clone();
         let creds = s.creds.clone();
+        s.progress = Progress::new();
         let opts = EncryptOptions {
             recovery: s.recovery,
+            progress: s.progress.clone(),
             ..Default::default()
         };
         let ctx2 = ctx.clone();
@@ -1284,6 +1345,7 @@ impl App {
                             recovery: inspect(&self.target).is_ok_and(|i| i.recovery),
                             notice: notes,
                             job: None,
+                            progress: Progress::new(),
                             error: None,
                             confirm_close: false,
                             close_when_done: false,
@@ -1627,12 +1689,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if working {
-                let msg = match self.action {
-                    _ if self.testing() => "Testing\u{2026}",
-                    Action::Encrypt => "Encrypting\u{2026}",
-                    Action::Decrypt => "Decrypting\u{2026}",
-                };
-                footer_status(ui, msg, true);
+                footer_progress(ui, &self.progress);
             }
         });
 
@@ -1942,7 +1999,7 @@ impl App {
             footer(ui, |ui| {
                 relock |= primary_button(ui, !busy, "Close and Encrypt").clicked();
                 if busy {
-                    footer_status(ui, "Encrypting\u{2026}", true);
+                    footer_progress(ui, &s.progress);
                 }
             });
         }
