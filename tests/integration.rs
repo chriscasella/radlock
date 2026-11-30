@@ -1403,6 +1403,19 @@ mod compression {
     }
 
     #[test]
+    fn inspect_reports_compression_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = encrypt_bytes(dir.path(), &text(300_000), &auto());
+        let info = radlock::inspect(&enc).unwrap();
+        assert!(info.compressed);
+        assert_eq!(info.size, fs::metadata(&enc).unwrap().len());
+
+        fs::remove_file(&enc).unwrap();
+        let plain = encrypt_bytes(dir.path(), &noise(10_000), &auto());
+        assert!(!radlock::inspect(&plain).unwrap().compressed);
+    }
+
+    #[test]
     fn noise_and_tiny_files_are_not_compressed() {
         let dir = tempfile::tempdir().unwrap();
         for original in [noise(300_000), b"hi".to_vec(), Vec::new()] {

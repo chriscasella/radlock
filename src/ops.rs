@@ -560,6 +560,10 @@ pub struct FileInfo {
     pub needs_keyfile: bool,
     /// The file carries recovery data.
     pub recovery: bool,
+    /// The contents were compressed before encrypting.
+    pub compressed: bool,
+    /// The size of the encrypted file, in bytes.
+    pub size: u64,
 }
 
 /// Reads `input`'s header (no password needed).
@@ -569,6 +573,8 @@ pub fn inspect(input: &Path) -> Result<FileInfo> {
         kind: opened.header.kind(),
         needs_keyfile: opened.header.needs_keyfile(),
         recovery: matches!(&opened.header, AnyHeader::V2(h) if h.recovery),
+        compressed: opened.header.compressed(),
+        size: opened.file_len,
     })
 }
 

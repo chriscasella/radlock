@@ -230,6 +230,59 @@ fn header(
     detail: Option<&str>,
     path: Option<&Path>,
 ) {
+    header_with(ui, kicker, tone, title, path, |ui| {
+        if let Some(d) = detail {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(d)
+                        .font(fonts::mono(12.0))
+                        .color(palette::TEXT_DIM),
+                )
+                .truncate(),
+            );
+        }
+    });
+}
+
+/// Like [`header`], with small outlined tags under the title instead of a detail line
+/// (a file's size, "compressed", "recovery data").
+fn header_tags(
+    ui: &mut Ui,
+    kicker: &str,
+    tone: Color32,
+    title: &str,
+    tags: &[String],
+    path: Option<&Path>,
+) {
+    header_with(ui, kicker, tone, title, path, |ui| {
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for tag in tags {
+                egui::Frame::new()
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER_HI))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(tag)
+                                .font(fonts::mono(11.0))
+                                .color(palette::TEXT_DIM),
+                        );
+                    });
+            }
+        });
+    });
+}
+
+fn header_with(
+    ui: &mut Ui,
+    kicker: &str,
+    tone: Color32,
+    title: &str,
+    path: Option<&Path>,
+    below_title: impl FnOnce(&mut Ui),
+) {
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.label(
         RichText::new(kicker.to_uppercase())
@@ -243,16 +296,7 @@ fn header(
     if let Some(p) = path {
         t.on_hover_text(p.display().to_string());
     }
-    if let Some(d) = detail {
-        ui.add(
-            egui::Label::new(
-                RichText::new(d)
-                    .font(fonts::mono(12.0))
-                    .color(palette::TEXT_DIM),
-            )
-            .truncate(),
-        );
-    }
+    below_title(ui);
     ui.spacing_mut().item_spacing.y = 8.0;
     divider(ui, tone_bar(tone));
 }
@@ -821,6 +865,24 @@ fn form_detail(action: Action, target: &Path) -> String {
     }
 }
 
+/// Tags for the decrypt window, from the file's header.
+fn file_tags(info: &radlock::FileInfo) -> Vec<String> {
+    let mut tags = vec![human_size(info.size)];
+    if info.kind == PayloadKind::Folder {
+        tags.push("folder".into());
+    }
+    if info.compressed {
+        tags.push("compressed".into());
+    }
+    if info.recovery {
+        tags.push("recovery data".into());
+    }
+    if info.needs_keyfile {
+        tags.push("keyfile".into());
+    }
+    tags
+}
+
 /// Result-screen lines for a decryption that needed its recovery data.
 fn repair_notes(d: &radlock::ops::Decrypted) -> Vec<String> {
     let mut notes = Vec::new();
@@ -931,6 +993,9 @@ struct App {
     action: Action,
     /// The line under the title: a size and the output name, or the folder.
     detail: String,
+    /// Decrypting: what the file's header says, shown as tags under the title
+    /// ("2.1 MB", "compressed", "recovery data"). Empty if the header is unreadable.
+    tags: Vec<String>,
     target: PathBuf,
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
@@ -976,6 +1041,7 @@ impl App {
         Self {
             action,
             detail: form_detail(action, &target),
+            tags: info.map(|i| file_tags(&i)).unwrap_or_default(),
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             overwrite: false,
@@ -1320,14 +1386,25 @@ impl App {
             Action::Decrypt if self.decrypts_folder => "folder",
             _ => "file",
         };
-        header(
-            ui,
-            &format!("{verb} {kind}"),
-            palette::LINK,
-            &display_name(&self.target),
-            Some(&self.detail),
-            Some(&self.target),
-        );
+        if self.tags.is_empty() {
+            header(
+                ui,
+                &format!("{verb} {kind}"),
+                palette::LINK,
+                &display_name(&self.target),
+                Some(&self.detail),
+                Some(&self.target),
+            );
+        } else {
+            header_tags(
+                ui,
+                &format!("{verb} {kind}"),
+                palette::LINK,
+                &display_name(&self.target),
+                &self.tags,
+                Some(&self.target),
+            );
+        }
 
         let working =
             matches!(self.stage, Stage::Form(FormStatus::Working(_))) || self.testing();
