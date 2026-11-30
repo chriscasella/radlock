@@ -914,6 +914,21 @@ mod recovery_data {
     }
 
     #[test]
+    fn verify_reports_repairable_damage_without_changing_the_file() {
+        let (_dir, enc) = encrypted_r(100 * CHUNK as usize);
+        flip(&enc, &[chunk_at(3) + 2, chunk_at(70) + 9]);
+        let before = fs::read(&enc).unwrap();
+        let v = radlock::verify(&enc, &pw()).unwrap();
+        assert_eq!((v.repaired_chunks, v.used_header_copy), (2, false));
+        assert!(v.was_repaired());
+        assert_eq!(fs::read(&enc).unwrap(), before, "verify must not write");
+
+        // Chunk 3 plus four more makes five in group 0: one more than can be rebuilt.
+        flip(&enc, &[chunk_at(4), chunk_at(5), chunk_at(6), chunk_at(7)]);
+        assert!(matches!(radlock::verify(&enc, &pw()), Err(Error::Unrepairable)));
+    }
+
+    #[test]
     fn five_damaged_chunks_in_one_group_is_too_many() {
         let (dir, enc) = encrypted_r(100 * CHUNK as usize);
         flip(&enc, &[chunk_at(1), chunk_at(2), chunk_at(3), chunk_at(4), chunk_at(5)]);
@@ -1253,5 +1268,69 @@ mod newer_slot_types {
             Err(Error::NeedsNewerVersion)
         ));
         assert!(!out.exists());
+    }
+}
+
+mod verify {
+    use super::*;
+    use radlock::verify;
+
+    fn encrypted(len: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(len)).unwrap();
+        let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        (dir, enc)
+    }
+
+    fn entries(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn intact_file_passes_and_nothing_is_written() {
+        let (dir, enc) = encrypted(5 * CHUNK as usize + 3);
+        let v = verify(&enc, &pw()).unwrap();
+        assert!(!v.was_repaired());
+        assert_eq!(entries(dir.path()), 1, "only the .radlock file");
+    }
+
+    #[test]
+    fn wrong_password_fails() {
+        let (_dir, enc) = encrypted(100);
+        assert!(matches!(
+            verify(&enc, &Credentials::password(b"wrong")),
+            Err(Error::Authentication)
+        ));
+    }
+
+    #[test]
+    fn damage_anywhere_in_the_body_fails() {
+        let len = 5 * CHUNK as usize;
+        let (_dir, enc) = encrypted(len);
+        let mut b = fs::read(&enc).unwrap();
+        let last = b.len() - 1;
+        b[last] ^= 1; // the final chunk's tag
+        fs::write(&enc, &b).unwrap();
+        assert!(matches!(verify(&enc, &pw()), Err(Error::Authentication)));
+    }
+
+    #[test]
+    fn truncation_fails() {
+        let (_dir, enc) = encrypted(5 * CHUNK as usize);
+        let b = fs::read(&enc).unwrap();
+        fs::write(&enc, &b[..b.len() - (CHUNK as usize + TAG_LEN)]).unwrap();
+        assert!(verify(&enc, &pw()).is_err());
+    }
+
+    #[test]
+    fn folders_verify_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.txt"), b"alpha").unwrap();
+        let enc = encrypt_path(&folder, None, &pw(), &opts()).unwrap();
+        assert!(!verify(&enc, &pw()).unwrap().was_repaired());
     }
 }

@@ -592,11 +592,37 @@ pub fn decrypt(
     }
 }
 
-/// Checks that `input` decrypts and authenticates completely with `creds`,
-/// without writing anything.
+/// What [`verify`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    /// Damaged chunks that recovery data could rebuild (0 for an intact file).
+    pub repaired_chunks: usize,
+    /// The header at the start is damaged; the copy at the end works.
+    pub used_header_copy: bool,
+}
+
+impl Verified {
+    /// True if the file is readable only thanks to its recovery data.
+    pub fn was_repaired(&self) -> bool {
+        self.repaired_chunks > 0 || self.used_header_copy
+    }
+}
+
+/// Checks that `input` decrypts and authenticates completely with `creds`, without
+/// writing anything. For files with recovery data, also reports damage that decrypting
+/// would repair (the file itself is not changed).
+pub fn verify(input: &Path, creds: &Credentials) -> Result<Verified> {
+    let (reader, used_header_copy) = body_reader(open_encrypted(input)?, creds)?;
+    let repaired_chunks = reader.finish()?;
+    Ok(Verified {
+        repaired_chunks,
+        used_header_copy,
+    })
+}
+
+/// Like [`verify`], without the repair report.
 pub fn verify_path(input: &Path, creds: &Credentials) -> Result<()> {
-    let (reader, _) = body_reader(open_encrypted(input)?, creds)?;
-    reader.finish().map(|_| ())
+    verify(input, creds).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------

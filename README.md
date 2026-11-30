@@ -196,6 +196,9 @@ If the file was encrypted with a keyfile, the window asks for that too.
   never replaces an existing folder.
 - If the file has recovery data and was damaged, Radlock repairs what it can and tells
   you. Consider encrypting it again onto healthy storage.
+- To check a file without decrypting it, enter the password and click **Test file**. It
+  confirms the password is right and every part of the file is intact, and writes
+  nothing.
 
 <p align="center">
   <img src="assets/screenshot-decrypt.png" width="462" alt="The Radlock Decrypt window">
@@ -217,6 +220,9 @@ on those.
 
 Afterwards the window lists each item with its result. One failure (a wrong password,
 a file in use) doesn't stop the others.
+
+When decrypting several files, **Test all** checks every one instead of decrypting them,
+which is a quick way to make sure a backup drive is still readable.
 
 > This applies to Radlock's entry on the Windows 11 main menu. In the classic "Show
 > more options" menu, Windows opens one window per item.
@@ -299,6 +305,7 @@ The technical details are under [Recovery data layout](#recovery-data-layout).
 | Also require a keyfile | Decrypting will need this exact file as well as the password. See [Keyfiles](#keyfiles). |
 | Add recovery data | About 6% larger; small damage can be repaired when decrypting. See [Recovery data](#recovery-data). |
 | Change this file's password… | (Decrypt window) Change the password or keyfile without re-encrypting. |
+| Test file | (Decrypt window) Check the password and that the file is intact, without writing anything. |
 
 Keyboard: **Enter** moves to the next field or submits; **Esc** cancels.
 
@@ -312,6 +319,7 @@ shell history).
 radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original] [--keyfile <file>] [--recovery]
 radlock decrypt <file.radlock>       [-o <output>] [--force] [--keyfile <file>]
 radlock change-password <file.radlock> [--keyfile <current>] [--new-keyfile <file> | --remove-keyfile]
+radlock verify <file.radlock>        [--keyfile <file>]
 radlock install-menu             # Windows: add Explorer integration
 radlock uninstall-menu           # Windows: remove it
 ```
@@ -334,6 +342,9 @@ radlock decrypt taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
 
 # Change the password (the keyfile, if any, is kept unless you say otherwise)
 radlock change-password taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
+
+# Check a file opens and is intact, without writing anything
+radlock verify Journal.radlock
 ```
 
 | Flag | Meaning |
@@ -599,6 +610,12 @@ line, choose another location with `-o`.
 **"Close these files first" / "The folder is still in use"**
 Another program has a file in that folder open, or a terminal's current directory is
 inside it. Close it and try again. Nothing was changed.
+
+**How do I check that a backup is still good?**
+Select the `.radlock` files, choose **Decrypt with Radlock**, enter the password and
+click **Test all** (or **Test file** for a single file). On the command line, use
+`radlock verify`. Nothing is written. For files with recovery data, it also tells you
+about damage that decrypting would repair.
 
 **Can I open `.radlock` files on another computer?**
 Yes. Install Radlock there (or just run the downloaded `radlock.exe`) and decrypt.

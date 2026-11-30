@@ -51,6 +51,8 @@ pub struct BatchApp {
     combine: Combine,
     archive_name: String,
     focus_requested: bool,
+    /// Decrypting: "Test all" was clicked, so files are only checked, not decrypted.
+    testing: bool,
     status: Status,
 }
 
@@ -88,6 +90,7 @@ impl BatchApp {
             combine: Combine::Separately,
             archive_name,
             focus_requested: false,
+            testing: false,
             status: Status::Idle,
         }
     }
@@ -155,7 +158,8 @@ impl BatchApp {
         None
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context, testing: bool) {
+        self.testing = testing;
         let (tx, rx) = channel();
         let done = Arc::new(AtomicUsize::new(0));
         let action = self.action;
@@ -209,6 +213,25 @@ impl BatchApp {
                                 name: display_name(item),
                                 outcome: r
                                     .map(|out| (out, Vec::new()))
+                                    .map_err(|e| friendly_error(&e)),
+                            });
+                            tick();
+                        }
+                    }
+                    (Action::Decrypt, _) if testing => {
+                        for item in &items {
+                            let r = inspect(item).and_then(|info| {
+                                let c = if info.needs_keyfile {
+                                    &creds
+                                } else {
+                                    &password_only
+                                };
+                                radlock::verify(item, c)
+                            });
+                            results.push(ItemResult {
+                                name: display_name(item),
+                                outcome: r
+                                    .map(|v| (item.clone(), verify_notes(&v)))
                                     .map_err(|e| friendly_error(&e)),
                             });
                             tick();
@@ -444,6 +467,7 @@ impl BatchApp {
         }
 
         let verb = self.action.verb();
+        let mut test = false;
         footer(ui, |ui| {
             let go = primary_button(ui, !working && problem.is_none(), verb)
                 .on_disabled_hover_text(problem.clone().unwrap_or_default());
@@ -451,11 +475,21 @@ impl BatchApp {
             if secondary_button(ui, !working, "Cancel").clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            if self.action == Action::Decrypt {
+                test = secondary_button(ui, !working && problem.is_none(), "Test all")
+                    .on_hover_text(
+                        "Check that every file opens and is intact, without decrypting \
+                         anything to disk.",
+                    )
+                    .on_disabled_hover_text(problem.clone().unwrap_or_default())
+                    .clicked();
+            }
             if let Status::Working { done, .. } = &self.status {
                 let step = (done.load(Ordering::SeqCst) + 1).min(self.steps());
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spinner();
                     let msg = match self.action {
+                        _ if self.testing => "Testing",
                         Action::Encrypt => "Encrypting",
                         Action::Decrypt => "Decrypting",
                     };
@@ -468,14 +502,15 @@ impl BatchApp {
                 });
             }
         });
-        if submit && !working && problem.is_none() {
-            self.start(ctx);
+        if (submit || test) && !working && problem.is_none() {
+            self.start(ctx, test);
         }
     }
 
     fn finished_ui(&self, ui: &mut Ui, ctx: &egui::Context, results: &[ItemResult]) {
         let ok = results.iter().filter(|r| r.outcome.is_ok()).count();
         let verb = match self.action {
+            _ if self.testing => "open and intact",
             Action::Encrypt => "encrypted",
             Action::Decrypt => "decrypted",
         };
@@ -492,14 +527,12 @@ impl BatchApp {
                 for r in results {
                     match &r.outcome {
                         Ok((out, notes)) => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "\u{2714}  {}  \u{2192}  {}",
-                                    r.name,
-                                    display_name(out)
-                                ))
-                                .color(palette::SUCCESS),
-                            );
+                            let line = if self.testing {
+                                format!("\u{2714}  {}", r.name)
+                            } else {
+                                format!("\u{2714}  {}  \u{2192}  {}", r.name, display_name(out))
+                            };
+                            ui.label(RichText::new(line).color(palette::SUCCESS));
                             for n in notes {
                                 ui.label(
                                     RichText::new(format!("      {n}"))

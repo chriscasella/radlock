@@ -15,7 +15,7 @@ mod batch;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
     change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
-    relock_folder, Credentials, EncryptOptions, Error, PayloadKind,
+    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Verified,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -526,6 +526,31 @@ fn repair_notes(d: &radlock::ops::Decrypted) -> Vec<String> {
     notes
 }
 
+/// What "Test file" found, for files that open: what recovery data would repair.
+fn verify_notes(v: &Verified) -> Vec<String> {
+    let mut notes = Vec::new();
+    if v.repaired_chunks > 0 {
+        notes.push(format!(
+            "{} damaged part(s) can be repaired with the file's recovery data.",
+            v.repaired_chunks
+        ));
+    }
+    if v.used_header_copy {
+        notes.push("The file's header is damaged, but its backup copy works.".into());
+    }
+    if v.was_repaired() {
+        notes.push("Consider decrypting it and encrypting it again onto healthy storage.".into());
+    }
+    notes
+}
+
+/// "Test file" in the decrypt window: checks the file without writing anything.
+enum TestState {
+    Idle,
+    Running(Receiver<Result<Verified, Error>>),
+    Done(Result<Verified, String>),
+}
+
 /// Which form the decrypt window shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -605,6 +630,7 @@ struct App {
     focus_requested: bool,
     allow_close: bool,
     stage: Stage,
+    test: TestState,
 }
 
 impl App {
@@ -637,7 +663,28 @@ impl App {
             focus_requested: false,
             allow_close: false,
             stage: Stage::Form(FormStatus::Idle),
+            test: TestState::Idle,
         }
+    }
+
+    fn testing(&self) -> bool {
+        matches!(self.test, TestState::Running(_))
+    }
+
+    fn start_test_job(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let target = self.target.clone();
+        let password = self.password.clone();
+        let keyfile = self.wants_keyfile().then(|| self.keyfile.clone()).flatten();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = credentials(&password, keyfile.as_deref())
+                .and_then(|creds| radlock::verify(&target, &creds));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.stage = Stage::Form(FormStatus::Idle);
+        self.test = TestState::Running(rx);
     }
 
     /// The keyfile the main form will use, if any.
@@ -795,6 +842,11 @@ impl App {
 
     /// Moves finished background work into the UI state.
     fn poll_jobs(&mut self, ctx: &egui::Context) {
+        if let TestState::Running(rx) = &self.test {
+            if let Ok(result) = rx.try_recv() {
+                self.test = TestState::Done(result.map_err(|e| friendly_error(&e)));
+            }
+        }
         match &mut self.stage {
             Stage::Form(FormStatus::Working(rx)) => {
                 let Ok(result) = rx.try_recv() else { return };
@@ -912,6 +964,7 @@ impl App {
             Stage::Form(FormStatus::Working(_)) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
+            // A test writes nothing, so closing mid-test is harmless; let it go.
             Stage::Unlocked(s) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if s.job.is_none() {
@@ -942,7 +995,8 @@ impl App {
             Some(&self.target),
         );
 
-        let working = matches!(self.stage, Stage::Form(FormStatus::Working(_)));
+        let working =
+            matches!(self.stage, Stage::Form(FormStatus::Working(_))) || self.testing();
         let mut submit = false;
 
         ui.add_enabled_ui(!working, |ui| {
@@ -959,6 +1013,10 @@ impl App {
             if !self.focus_requested {
                 pw.request_focus();
                 self.focus_requested = true;
+            }
+            if pw.changed() {
+                // A test result is about the password it was run with.
+                self.test = TestState::Idle;
             }
             let mut enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
@@ -1073,16 +1131,48 @@ impl App {
             });
         }
 
-        if self.action == Action::Decrypt && !working {
-            ui.add_space(2.0);
-            if link_button(ui, "Change this file's password\u{2026}").clicked() {
-                self.mode = Mode::ChangePassword;
-                self.focus_requested = false;
-                self.stage = Stage::Form(FormStatus::Idle);
+        if let TestState::Done(result) = &self.test {
+            ui.add_space(4.0);
+            match result {
+                Ok(v) if v.was_repaired() => banner(ui, Tone::Warn, 0.0, |ui| {
+                    banner_title(ui, Tone::Warn, "This file opens, but it's damaged");
+                    for note in verify_notes(v) {
+                        body_text(ui, note);
+                    }
+                }),
+                Ok(_) => banner(ui, Tone::Success, 0.0, |ui| {
+                    banner_title(ui, Tone::Success, "\u{2714} This file opens and is intact");
+                    body_text(ui, "The password is right and every part of the file checks out.");
+                }),
+                Err(msg) => banner(ui, Tone::Danger, 0.0, |ui| {
+                    banner_title(ui, Tone::Danger, "Test failed");
+                    body_text(ui, msg.as_str());
+                }),
             }
         }
 
         let problem = self.validation_error();
+        if self.action == Action::Decrypt && !working {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if link_button(ui, "Change this file's password\u{2026}").clicked() {
+                    self.mode = Mode::ChangePassword;
+                    self.focus_requested = false;
+                    self.stage = Stage::Form(FormStatus::Idle);
+                    self.test = TestState::Idle;
+                }
+                ui.label(RichText::new("\u{00b7}").small().color(palette::TEXT_FAINT));
+                let test = ui
+                    .add_enabled_ui(problem.is_none(), |ui| link_button(ui, "Test file"))
+                    .inner
+                    .on_hover_text("Check that the password works and the file is intact, without decrypting it to disk.")
+                    .on_disabled_hover_text(problem.unwrap_or_default());
+                if test.clicked() {
+                    self.start_test_job(ctx);
+                }
+            });
+        }
+
         footer(ui, |ui| {
             let go = primary_button(ui, !working && problem.is_none(), verb)
                 .on_disabled_hover_text(problem.unwrap_or_default());
@@ -1094,6 +1184,7 @@ impl App {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spinner();
                     let msg = match self.action {
+                        _ if self.testing() => "Testing\u{2026}",
                         Action::Encrypt => "Encrypting\u{2026}",
                         Action::Decrypt => "Decrypting\u{2026}",
                     };
@@ -1103,6 +1194,7 @@ impl App {
         });
 
         if submit && !working && problem.is_none() {
+            self.test = TestState::Idle;
             self.start_form_job(ctx);
         }
     }

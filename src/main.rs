@@ -103,6 +103,33 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("Consider encrypting it again onto healthy storage.");
             }
         }
+        Command::Verify { input, keyfile } => {
+            if keyfile.is_none() && radlock::needs_keyfile(&input)? {
+                return Err(Error::KeyfileRequired);
+            }
+            let pw = prompt("Password: ")?;
+            let creds = credentials(&pw, keyfile.as_deref())?;
+            eprintln!("Checking...");
+            let v = radlock::verify(&input, &creds)?;
+            if v.was_repaired() {
+                if v.repaired_chunks > 0 {
+                    eprintln!(
+                        "{} damaged block(s) can be repaired with the file's recovery data.",
+                        v.repaired_chunks
+                    );
+                }
+                if v.used_header_copy {
+                    eprintln!("The file's header is damaged; its backup copy works.");
+                }
+                eprintln!(
+                    "OK: {} opens, but consider decrypting it and encrypting it again onto \
+                     healthy storage.",
+                    input.display()
+                );
+            } else {
+                eprintln!("OK: {} opens and is intact.", input.display());
+            }
+        }
         Command::ChangePassword {
             input,
             keyfile,

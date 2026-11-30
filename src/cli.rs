@@ -48,6 +48,15 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         keyfile: Option<PathBuf>,
     },
+    /// Check that a .radlock file opens and is intact, without writing anything.
+    /// Exits with an error if the password is wrong or the file is damaged.
+    Verify {
+        /// Encrypted .radlock file
+        input: PathBuf,
+        /// Keyfile the file was encrypted with
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+    },
     /// Change the password (and optionally the keyfile) of a .radlock file. Only the
     /// header is rewritten, so this is quick even for very large files.
     ChangePassword {
