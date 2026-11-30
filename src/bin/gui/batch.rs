@@ -35,7 +35,6 @@ enum Status {
 }
 
 pub struct BatchApp {
-    logo: TextureHandle,
     action: Action,
     items: Vec<PathBuf>,
     password: Zeroizing<String>,
@@ -77,7 +76,7 @@ fn short_name(p: &Path) -> String {
 }
 
 impl BatchApp {
-    pub fn new(logo: TextureHandle, action: Action, items: Vec<PathBuf>) -> Self {
+    pub fn new(action: Action, items: Vec<PathBuf>) -> Self {
         let keyfile_required = action == Action::Decrypt
             && items
                 .iter()
@@ -97,7 +96,6 @@ impl BatchApp {
             Vec::new()
         };
         Self {
-            logo,
             action,
             items,
             password: Zeroizing::new(String::new()),
@@ -363,16 +361,16 @@ impl BatchApp {
     fn form_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let n = self.items.len();
         let kicker = match self.action {
-            Action::Encrypt => format!("ENCRYPT {n} ITEMS"),
-            Action::Decrypt => format!("DECRYPT {n} FILES"),
+            Action::Encrypt => format!("Encrypt {n} items"),
+            Action::Decrypt => format!("Decrypt {n} files"),
         };
         let folder = self.folder();
         header(
             ui,
-            &self.logo,
             &kicker,
-            palette::ACCENT_HOVER,
+            palette::LINK,
             &format!("{} and {} more", display_name(&self.items[0]), n - 1),
+            Some(&folder.display().to_string()),
             Some(&folder),
         );
         self.item_list(ui);
@@ -407,7 +405,7 @@ impl BatchApp {
                         ui.add_space(24.0);
                         ui.label(
                             RichText::new("Decrypts to a folder with this name.")
-                                .small()
+                                .size(12.0)
                                 .color(palette::TEXT_FAINT),
                         );
                     });
@@ -582,20 +580,17 @@ impl BatchApp {
             }
             if let Status::Working { done, .. } = &self.status {
                 let step = (done.load(Ordering::SeqCst) + 1).min(self.steps());
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spinner();
-                    let msg = match self.action {
-                        _ if self.testing => "Testing",
-                        Action::Encrypt => "Encrypting",
-                        Action::Decrypt => "Decrypting",
-                    };
-                    let text = if self.steps() > 1 {
-                        format!("{msg} {step} of {}\u{2026}", self.steps())
-                    } else {
-                        format!("{msg}\u{2026}")
-                    };
-                    ui.label(RichText::new(text).color(palette::TEXT_DIM));
-                });
+                let msg = match self.action {
+                    _ if self.testing => "Testing",
+                    Action::Encrypt => "Encrypting",
+                    Action::Decrypt => "Decrypting",
+                };
+                let text = if self.steps() > 1 {
+                    format!("{msg} {step} of {}\u{2026}", self.steps())
+                } else {
+                    format!("{msg}\u{2026}")
+                };
+                footer_status(ui, &text, true);
             }
         });
         if (submit || test) && !working && problem.is_none() {
@@ -615,7 +610,7 @@ impl BatchApp {
         } else {
             (format!("{ok} of {} {verb}", results.len()), palette::WARN)
         };
-        header(ui, &self.logo, "DONE", tone, &title, None);
+        header(ui, "Done", tone, &title, None, None);
         egui::ScrollArea::vertical()
             .max_height(260.0)
             .auto_shrink([false, true])
