@@ -40,6 +40,8 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 zeroize = "1"
+# Automatic compression before encrypting (src/compress.rs).
+zstd = { version = "0.14.5", default-features = false }
 
 [workspace]
 # shell-ext builds radlock_shell.dll, the Windows 11 context menu handler.

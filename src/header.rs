@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! fixed part (31 bytes, authenticated by every body chunk)
-//!   0  magic "RDLK" | 4 version=2 | 5 algorithm | 6 payload kind | 7 reserved=0
+//!   0  magic "RDLK" | 4 version=2 | 5 algorithm | 6 payload kind | 7 feature flags
 //!   8  chunk size u32 | 12 stream nonce prefix [19]
 //! 31 slot count u8 (1..=8)
 //! 32 slots, SLOT_LEN bytes each
@@ -30,6 +30,11 @@ pub const ALG_XCHACHA20POLY1305_STREAM_BE32_RS: u8 = 2;
 /// Marks the end of a file with recovery data: `[header copy][u32 header length][this]`.
 pub const COPY_MAGIC: &[u8; 8] = b"RDLKCOPY";
 pub const COPY_FOOTER_LEN: usize = 4 + COPY_MAGIC.len();
+
+/// v2 header byte 7, bit 0: the payload was compressed with zstd before encrypting.
+pub const FLAG_ZSTD: u8 = 1;
+/// Every flag this version understands; any other set bit needs a newer version.
+pub const KNOWN_FLAGS: u8 = FLAG_ZSTD;
 
 pub const SALT_LEN: usize = 16;
 /// XChaCha20 nonce (24) minus STREAM-BE32 overhead (4-byte counter + 1-byte last flag).
@@ -244,6 +249,8 @@ pub struct Header {
     pub chunk_size: u32,
     /// Algorithm 2: the body carries recovery data and the header is repeated at the end.
     pub recovery: bool,
+    /// The payload is zstd-compressed (flag in byte 7, so every chunk authenticates it).
+    pub compressed: bool,
     pub nonce_prefix: [u8; NONCE_PREFIX_LEN],
     pub slots: Vec<Slot>,
 }
@@ -256,6 +263,7 @@ impl Header {
             kind,
             chunk_size,
             recovery: false,
+            compressed: false,
             nonce_prefix: random()?,
             slots: Vec::new(),
         })
@@ -267,6 +275,14 @@ impl Header {
         validate_recovery_chunk(self.chunk_size)?;
         self.recovery = true;
         Ok(self)
+    }
+
+    fn flags(&self) -> u8 {
+        if self.compressed {
+            FLAG_ZSTD
+        } else {
+            0
+        }
     }
 
     fn algorithm(&self) -> u8 {
@@ -285,7 +301,7 @@ impl Header {
         b[4] = VERSION;
         b[5] = self.algorithm();
         b[6] = self.kind as u8;
-        b[7] = 0;
+        b[7] = self.flags();
         b[8..12].copy_from_slice(&self.chunk_size.to_le_bytes());
         b[12..31].copy_from_slice(&self.nonce_prefix);
         b
@@ -321,8 +337,9 @@ impl Header {
             other => return Err(Error::UnsupportedAlgorithm(other)),
         };
         let kind = PayloadKind::from_byte(fixed[6])?;
-        if fixed[7] != 0 {
-            // Reserved for feature flags; any set bit is a feature from a later version.
+        let flags = fixed[7];
+        if flags & !KNOWN_FLAGS != 0 {
+            // A feature from a later version.
             return Err(Error::NeedsNewerVersion);
         }
         let chunk_size = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
@@ -345,6 +362,7 @@ impl Header {
             kind,
             chunk_size,
             recovery,
+            compressed: flags & FLAG_ZSTD != 0,
             nonce_prefix: fixed[12..31].try_into().unwrap(),
             slots,
         })
@@ -434,6 +452,10 @@ impl AnyHeader {
             AnyHeader::V1(..) => false,
             AnyHeader::V2(h) => h.needs_keyfile(),
         }
+    }
+
+    pub fn compressed(&self) -> bool {
+        matches!(self, AnyHeader::V2(h) if h.compressed)
     }
 }
 
@@ -561,13 +583,28 @@ mod tests {
     }
 
     #[test]
-    fn feature_flags_need_a_newer_version() {
-        let mut b = header(1).to_bytes();
-        b[7] = 1;
-        assert!(matches!(
-            read_header(&mut b.as_slice()),
-            Err(Error::NeedsNewerVersion)
-        ));
+    fn unknown_feature_flags_need_a_newer_version() {
+        for flag in (0..8).map(|bit| 1u8 << bit).filter(|f| f & KNOWN_FLAGS == 0) {
+            let mut b = header(1).to_bytes();
+            b[7] = flag;
+            assert!(matches!(
+                read_header(&mut b.as_slice()),
+                Err(Error::NeedsNewerVersion)
+            ));
+        }
+    }
+
+    #[test]
+    fn compression_flag_roundtrips_and_is_in_the_fixed_part() {
+        let mut h = header(1);
+        let plain = h.fixed_bytes();
+        h.compressed = true;
+        assert_eq!(h.fixed_bytes()[7], FLAG_ZSTD);
+        assert_ne!(h.fixed_bytes(), plain, "the body authenticates the flag");
+        match read_header(&mut h.to_bytes().as_slice()).unwrap() {
+            AnyHeader::V2(parsed) => assert!(parsed.compressed),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

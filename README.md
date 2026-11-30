@@ -87,6 +87,9 @@ Argon2id).
   put in place once everything succeeds.
 - **Fast and memory-friendly.** Files are streamed in chunks, so a 50 GB file uses
   the same small amount of memory as a 5 KB one.
+- **Smaller files, automatically.** Documents and text are compressed before they're
+  encrypted, often to a fraction of their size. Photos, video and zip files, which
+  don't shrink, are left as they are. There's nothing to set.
 - **Command-line tool included** for scripting and power users.
 
 ## Installation
@@ -360,6 +363,7 @@ radlock passphrase
 | `--delete-original` | Delete the original after the encrypted copy is written and verified. |
 | `--keyfile` | Also require this file (encrypt), or supply it (decrypt / change-password). |
 | `--recovery` | Add recovery data when encrypting (about 6% larger). |
+| `--no-compress` | Don't compress when encrypting (by default Radlock compresses when it helps). |
 | `--new-keyfile`, `--remove-keyfile` | `change-password` only: switch to a different keyfile, or stop using one. |
 
 Run `radlock --help` or `radlock <command> --help` for details.
@@ -388,6 +392,9 @@ Run `radlock --help` or `radlock <command> --help` for details.
 
 - **A weak password.** No encryption can save a guessable password. Use something long
   and unique; Radlock warns you below 12 characters.
+- **Hiding how compressible the contents are.** A compressed file's encrypted size
+  depends on its contents (that's what compression does). For files at rest that's
+  harmless; if it matters to you, use `--no-compress`.
 - **Malware or someone with access to your unlocked computer.** While a folder is
   decrypted, its files are ordinary files on disk.
 - **Leftover copies.** Deleting the original is a normal delete, not a secure wipe.
@@ -407,6 +414,7 @@ Run `radlock --help` or `radlock <command> --help` for details.
 | Keyfile | Hashed with BLAKE3 and fed to Argon2id as its secret input, so the password and keyfile are both required and neither can be attacked alone |
 | Header | Every byte is authenticated: the fixed part by every chunk, each key slot by its own wrapping. Parameters are range-checked before use, so a malicious file can't make the app allocate huge amounts of memory. |
 | Randomness | Operating system CSPRNG |
+| Compression | zstd level 3, before encrypting, when a sample of the first 1 MiB shrinks by at least 5%. Recorded in an authenticated header flag. The decoder accepts windows up to 8 MiB, so a crafted file can't make it allocate more. |
 | Folders | Packed into a tar archive, then encrypted as one stream. Unpacking is strict, because a `.radlock` may come from someone else: only plain files and folders are extracted. Links, devices, `..` or absolute paths, and (on Windows) alternate data streams, reserved names like `CON` or `nul.txt`, and other names Windows treats specially are refused, and nothing is extracted. Folders containing symbolic links or junctions aren't encrypted. |
 | Secrets in memory | Password and key are wiped from memory when no longer needed (best effort) |
 
@@ -430,7 +438,7 @@ the same file (a recovery key, say) without changing the format.
 | 4 | 1 | Format version | `2` |
 | 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32; `2` = the same plus [recovery data](#recovery-data-layout) |
 | 6 | 1 | Payload kind | `0` = single file, `1` = tar archive of a folder |
-| 7 | 1 | Feature flags | `0` in this version; a set bit means a feature from a later version |
+| 7 | 1 | Feature flags | bit 0 = payload is zstd-compressed; any other set bit means a feature from a later version |
 | 8 | 4 | Chunk size (plaintext bytes) | u32 |
 | 12 | 19 | Nonce prefix | random; STREAM appends a 4-byte counter and a 1-byte "last" flag |
 | 31 | 1 | Key slot count | 1–8 |
@@ -475,6 +483,10 @@ authentication.
 tag), except the final chunk, which holds `0..=chunk_size` plaintext bytes + 16. The
 final chunk is always present, even for an empty input, and is sealed with the STREAM
 "last" flag. Nonces are derived, never stored.
+
+**Compression.** If flag bit 0 is set, the plaintext (the file's contents, or the tar
+archive of a folder) is a zstd stream, decompressed after decryption. The flag is in
+the fixed part, so removing or adding it breaks authentication.
 
 **Changing a password** rewrites only the matching slot, which is the same size, so
 the header is overwritten in place. The old header is first saved to
@@ -606,6 +618,10 @@ another copy of the file, use that.
 The file was saved with recovery data by Radlock 0.4 or newer, and you're using an
 older version. [Update Radlock](https://github.com/chriscasella/radlock/releases/latest).
 
+**"Invalid header: reserved byte is not zero" or "update Radlock to open it"**
+The file uses a feature from a newer version of Radlock, such as compression (added in
+0.5). [Update Radlock](https://github.com/chriscasella/radlock/releases/latest).
+
 **"Output already exists"**
 There's already a file where Radlock wants to write, often the original sitting next
 to the `.radlock`. Tick **Overwrite output if it already exists**, move the existing
@@ -685,6 +701,7 @@ src/
 ├── archive.rs    folder packing and hardened unpacking (tar)
 ├── ops.rs        encrypt / decrypt / verify / change password / relock / delete-original
 ├── passphrase.rs random passphrases (EFF large wordlist)
+├── compress.rs   automatic zstd compression: sampling, encoder and decoder limits
 ├── shell.rs      Windows Explorer integration
 ├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types

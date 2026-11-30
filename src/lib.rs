@@ -2,6 +2,7 @@
 //! The on-disk format is documented under "File format" in README.md.
 
 pub mod archive;
+pub mod compress;
 pub mod error;
 pub mod header;
 pub mod kdf;
@@ -13,6 +14,7 @@ pub mod recovery;
 pub mod shell;
 pub mod stream;
 
+pub use compress::Compression;
 pub use error::{Error, Result};
 pub use header::{KdfParams, PayloadKind};
 pub use keys::{keyfile_hash, Credentials};

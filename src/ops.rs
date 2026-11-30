@@ -1,6 +1,7 @@
 //! High-level encrypt/decrypt of paths, with atomic output.
 
 use crate::archive;
+use crate::compress::{self, Compression, SampleSink};
 use crate::error::{Error, Result};
 use crate::header::{
     read_header, AnyHeader, Header, KdfParams, PayloadKind, COPY_FOOTER_LEN, COPY_MAGIC,
@@ -26,6 +27,8 @@ pub struct EncryptOptions {
     /// Add recovery data (about 6% larger; repairs small damage) and a copy of the
     /// header at the end. See `recovery`.
     pub recovery: bool,
+    /// Compress before encrypting. `Auto` (the default) decides from a sample.
+    pub compression: Compression,
 }
 
 impl Default for EncryptOptions {
@@ -35,6 +38,7 @@ impl Default for EncryptOptions {
             chunk_size: DEFAULT_CHUNK_SIZE,
             force: false,
             recovery: false,
+            compression: Compression::Auto,
         }
     }
 }
@@ -226,12 +230,19 @@ fn encrypt_source(
 ) -> Result<PathBuf> {
     let kind = source.kind();
     let out_dir = parent_dir(&output);
+    let compressed = match opts.compression {
+        Compression::Auto => compress::worth_compressing(&sample(&source)?)?,
+        Compression::Never => false,
+        Compression::Always => true,
+    };
 
     // Envelope encryption: a random data key encrypts the body; the slot wraps it.
     let mut header = Header::new(kind, opts.chunk_size)?;
     if opts.recovery {
         header = header.with_recovery()?;
     }
+    // Set before the fixed part is taken: every chunk authenticates the flag.
+    header.compressed = compressed;
     let fixed = header.fixed_bytes();
     let data_key = keys::new_data_key()?;
     header
@@ -250,7 +261,7 @@ fn encrypt_source(
         let parity = ParityWriter::new(sink, chunk)?;
         let writer = EncryptWriter::new(parity, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        let mut sink = write_payload(writer, &source)?.finish()?;
+        let mut sink = write_payload(writer, &source, compressed)?.finish()?;
         // Copy of the header at the end, then its length and a marker, so a damaged
         // header can be recovered.
         sink.write_all(&header_bytes)?;
@@ -260,7 +271,7 @@ fn encrypt_source(
     } else {
         let writer = EncryptWriter::new(sink, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        write_payload(writer, &source)?.flush()?;
+        write_payload(writer, &source, compressed)?.flush()?;
     }
     tmp.as_file().sync_all()?;
 
@@ -276,15 +287,52 @@ fn encrypt_source(
     Ok(output)
 }
 
-/// Encrypts the file's contents, or the archive of the folder or items, into `writer`.
-fn write_payload<W: Write>(mut writer: EncryptWriter<W>, source: &Source<'_>) -> Result<W> {
+/// Writes the file's contents, or the archive of the folder or items, to `out`.
+fn copy_source<W: Write>(out: &mut W, source: &Source<'_>) -> Result<()> {
     match source {
         Source::File(input) => {
             let mut src = BufReader::new(File::open(input)?);
-            io::copy(&mut src, &mut writer)?;
+            io::copy(&mut src, out)?;
         }
-        Source::Folder(input) => archive::pack_folder(&mut writer, input)?,
-        Source::Items(items) => archive::pack_items(&mut writer, items)?,
+        Source::Folder(input) => archive::pack_folder(out, input)?,
+        Source::Items(items) => archive::pack_items(out, items)?,
+    }
+    Ok(())
+}
+
+/// The first [`compress::SAMPLE_LEN`] bytes of what [`copy_source`] would write.
+fn sample(source: &Source<'_>) -> Result<Vec<u8>> {
+    let mut sink = SampleSink::default();
+    match source {
+        Source::File(input) => {
+            File::open(input)?
+                .take(compress::SAMPLE_LEN as u64)
+                .read_to_end(&mut sink.buf)?;
+        }
+        _ => {
+            // Archiving stops with an error once the sample is full; that's expected.
+            if let Err(e) = copy_source(&mut sink, source) {
+                if !sink.is_full() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(sink.buf)
+}
+
+/// Encrypts the payload into `writer`, compressing it first if `compressed`.
+fn write_payload<W: Write>(
+    mut writer: EncryptWriter<W>,
+    source: &Source<'_>,
+    compressed: bool,
+) -> Result<W> {
+    if compressed {
+        let mut z = compress::encoder(writer)?;
+        copy_source(&mut z, source)?;
+        writer = z.finish()?;
+    } else {
+        copy_source(&mut writer, source)?;
     }
     Ok(writer.finish()?)
 }
@@ -411,9 +459,65 @@ impl Body {
     }
 }
 
-/// Unlocks the body: runs the KDF and returns a verifying reader, plus whether the
-/// header copy had to be used.
-fn body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> {
+/// The decrypted payload: the verifying body reader, decompressing it if the file was
+/// compressed. Authentication is always checked on the body underneath.
+enum Payload {
+    Raw(Body),
+    Zstd(zstd::stream::read::Decoder<'static, BufReader<Body>>),
+}
+
+impl Read for Payload {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Payload::Raw(b) => b.read(buf),
+            Payload::Zstd(d) => d.read(buf),
+        }
+    }
+}
+
+impl Payload {
+    fn new(body: Body, compressed: bool) -> Result<Self> {
+        Ok(if compressed {
+            Payload::Zstd(compress::decoder(body)?)
+        } else {
+            Payload::Raw(body)
+        })
+    }
+
+    fn body(&self) -> &Body {
+        match self {
+            Payload::Raw(b) => b,
+            Payload::Zstd(d) => d.get_ref().get_ref(),
+        }
+    }
+
+    fn auth_failed(&self) -> bool {
+        self.body().auth_failed()
+    }
+
+    fn failure(&self) -> Error {
+        self.body().failure()
+    }
+
+    /// Reads the body to the end and checks everything; returns how many chunks were
+    /// repaired. For compressed files, call after the decompressed data is consumed.
+    fn finish(self) -> Result<usize> {
+        match self {
+            Payload::Raw(b) => b.finish(),
+            Payload::Zstd(d) => d.finish().into_inner().finish(),
+        }
+    }
+}
+
+/// Unlocks the payload: runs the KDF and returns a verifying (and, if needed,
+/// decompressing) reader, plus whether the header copy had to be used.
+fn body_reader(opened: Opened, creds: &Credentials) -> Result<(Payload, bool)> {
+    let compressed = opened.header.compressed();
+    let (body, used_copy) = raw_body_reader(opened, creds)?;
+    Ok((Payload::new(body, compressed)?, used_copy))
+}
+
+fn raw_body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> {
     match &opened.header {
         AnyHeader::V1(h, raw) => {
             let key = creds.v1_key(&h.kdf, &h.salt)?;
@@ -612,7 +716,17 @@ impl Verified {
 /// writing anything. For files with recovery data, also reports damage that decrypting
 /// would repair (the file itself is not changed).
 pub fn verify(input: &Path, creds: &Credentials) -> Result<Verified> {
-    let (reader, used_header_copy) = body_reader(open_encrypted(input)?, creds)?;
+    let (mut reader, used_header_copy) = body_reader(open_encrypted(input)?, creds)?;
+    if let Payload::Zstd(_) = reader {
+        // Decompress too: the compressed stream itself must be well-formed.
+        if let Err(e) = io::copy(&mut reader, &mut io::sink()) {
+            return Err(if reader.auth_failed() {
+                reader.failure()
+            } else {
+                Error::Io(e)
+            });
+        }
+    }
     let repaired_chunks = reader.finish()?;
     Ok(Verified {
         repaired_chunks,

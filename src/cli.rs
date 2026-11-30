@@ -33,6 +33,10 @@ pub enum Command {
         /// can be repaired when decrypting
         #[arg(long)]
         recovery: bool,
+        /// Don't compress. By default Radlock compresses when it helps (documents,
+        /// text) and skips it when it doesn't (photos, video, archives).
+        #[arg(long)]
+        no_compress: bool,
     },
     /// Decrypt a .radlock file back to the original file or folder
     Decrypt {

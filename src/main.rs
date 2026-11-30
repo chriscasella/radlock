@@ -3,7 +3,7 @@ mod cli;
 use clap::Parser;
 use cli::{Cli, Command};
 use radlock::{
-    change_credentials, encrypt_and_delete, encrypt_path, keyfile_hash,
+    change_credentials, encrypt_and_delete, encrypt_path, keyfile_hash, Compression,
     Credentials, EncryptOptions, Error, Result,
 };
 use std::path::Path;
@@ -54,6 +54,7 @@ fn run(cli: Cli) -> Result<()> {
             delete_original,
             keyfile,
             recovery,
+            no_compress,
         } => {
             // Hash the keyfile before prompting, so a bad path fails fast.
             let keyfile = keyfile.as_deref().map(keyfile_hash).transpose()?;
@@ -65,6 +66,11 @@ fn run(cli: Cli) -> Result<()> {
             let opts = EncryptOptions {
                 force,
                 recovery,
+                compression: if no_compress {
+                    Compression::Never
+                } else {
+                    Compression::Auto
+                },
                 ..Default::default()
             };
             eprintln!("Encrypting...");
