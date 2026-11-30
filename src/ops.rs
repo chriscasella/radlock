@@ -9,6 +9,7 @@ use crate::header::{
 use crate::keys::{self, Credentials, Key};
 use crate::recovery::{read_exact_at, ParityWriter, RecoveringReader};
 use crate::stream::{DecryptReader, EncryptWriter};
+use crate::wipe;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -159,8 +160,9 @@ pub fn encrypt_items(
     encrypt_source(Source::Items(items), output.to_path_buf(), creds, opts)
 }
 
-/// Like [`encrypt_items`], then deletes the originals once the result is verified.
-/// Refuses up front if anything is open elsewhere. Normal deletes (no Recycle Bin).
+/// Like [`encrypt_items`], then deletes the originals once the result is verified,
+/// overwriting them first (see [`wipe`]). Refuses up front if anything is open
+/// elsewhere. Skips the Recycle Bin.
 pub fn encrypt_items_and_delete(
     items: &[PathBuf],
     output: &Path,
@@ -203,9 +205,9 @@ pub fn encrypt_items_and_delete(
         .iter()
         .filter(|item| {
             let r = if item.is_dir() {
-                remove_tree(item)
+                wipe::wipe_tree(item)
             } else {
-                remove_file_forced(item)
+                wipe::wipe_file(item)
             };
             r.is_err()
         })
@@ -929,25 +931,9 @@ pub fn file_in_use(path: &Path) -> bool {
     }
 }
 
-fn remove_file_forced(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            let mut perms = fs::metadata(path)?.permissions();
-            if !perms.readonly() {
-                return Err(first);
-            }
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms)?;
-            fs::remove_file(path)
-        }
-    }
-}
-
 /// Encrypts `input` (file or folder), verifies the result decrypts with `creds`,
-/// and only then deletes the original. This is a normal delete, not a secure wipe,
-/// and it bypasses the Recycle Bin. Refuses up front if anything is open elsewhere,
+/// and only then deletes the original, overwriting it first (see [`wipe`]). It
+/// bypasses the Recycle Bin. Refuses up front if anything is open elsewhere,
 /// so the encrypted copy can't miss changes still being written.
 pub fn encrypt_and_delete(
     input: &Path,
@@ -988,7 +974,7 @@ pub fn encrypt_and_delete(
         let _ = fs::remove_file(&tmp_enc);
         return Err(e);
     }
-    remove_file_forced(input).map_err(|e| {
+    wipe::wipe_file(input).map_err(|e| {
         Error::Usage(format!(
             "encrypted to {}, but could not delete the original {} ({e})",
             output.display(),
@@ -1014,31 +1000,6 @@ fn unused_sibling(parent: &Path, base: &std::ffi::OsStr, tag: &str) -> PathBuf {
     unreachable!()
 }
 
-/// Deletes a folder tree, clearing read-only attributes if the first attempt fails.
-fn remove_tree(dir: &Path) -> io::Result<()> {
-    if fs::remove_dir_all(dir).is_ok() {
-        return Ok(());
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in fs::read_dir(&d)?.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&path, perms);
-                }
-                if meta.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-    }
-    fs::remove_dir_all(dir)
-}
-
 /// Re-encrypts a previously decrypted folder back into `enc_path`, then deletes the
 /// decrypted folder. Steps, in order:
 ///
@@ -1046,7 +1007,7 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
 /// 2. Rename the folder to a hidden staging name. Windows refuses this while anything
 ///    inside is in use ([`Error::FolderInUse`]), and it stops further edits meanwhile.
 /// 3. Encrypt to a temporary file, verify it decrypts, then replace `enc_path`.
-/// 4. Delete the decrypted folder.
+/// 4. Delete the decrypted folder, overwriting its files first (see [`wipe`]).
 ///
 /// If steps 1–3 fail, the folder is put back exactly where it was and `enc_path` is
 /// unchanged.
@@ -1112,7 +1073,7 @@ pub fn relock_folder(
         return Err(e);
     }
 
-    remove_tree(&staging).map_err(|e| {
+    wipe::wipe_tree(&staging).map_err(|e| {
         Error::Usage(format!(
             "folder was encrypted to {}, but the decrypted copy could not be fully \
              deleted; remove {} manually ({e})",

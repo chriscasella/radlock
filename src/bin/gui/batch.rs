@@ -55,6 +55,8 @@ pub struct BatchApp {
     testing: bool,
     /// The password was filled in by Suggest and hasn't been edited since.
     suggested: bool,
+    /// Encrypting: why overwriting the originals may not erase every copy.
+    storage_note: Option<&'static str>,
     status: Status,
 }
 
@@ -76,6 +78,9 @@ impl BatchApp {
                 .iter()
                 .any(|p| inspect(p).is_ok_and(|i| i.needs_keyfile));
         let archive_name = format!("{} and {} more", short_name(&items[0]), items.len() - 1);
+        let storage_note = (action == Action::Encrypt)
+            .then(|| radlock::wipe::storage_note(&items[0]))
+            .flatten();
         Self {
             logo,
             action,
@@ -94,6 +99,7 @@ impl BatchApp {
             focus_requested: false,
             testing: false,
             suggested: false,
+            storage_note,
             status: Status::Idle,
         }
     }
@@ -456,8 +462,8 @@ impl BatchApp {
                     "Delete the originals after encrypting",
                 )
                 .on_hover_text(
-                    "Each is deleted only after its encrypted copy is written and verified.\n\
-                     Permanent: skips the Recycle Bin.",
+                    "Each only after its encrypted copy is written and verified. The \
+                     originals are overwritten, then deleted. Permanent: skips the Recycle Bin.",
                 );
             }
         });
@@ -468,8 +474,12 @@ impl BatchApp {
                 banner_title(ui, Tone::Warn, "The originals will be permanently deleted");
                 body_text(
                     ui,
-                    "They skip the Recycle Bin. Make sure you remember the password.",
+                    "They're overwritten, then deleted, skipping the Recycle Bin. Make \
+                     sure you remember the password.",
                 );
+                if let Some(note) = self.storage_note {
+                    ui.label(RichText::new(note).small().color(palette::TEXT_FAINT));
+                }
             });
         }
         let problem = self.validation_error();

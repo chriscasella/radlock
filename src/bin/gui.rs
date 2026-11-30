@@ -669,6 +669,9 @@ struct App {
     test: TestState,
     /// The new password was filled in by Suggest and hasn't been edited since.
     suggested: bool,
+    /// Encrypting: why overwriting the original may not erase every copy (SSD, cloud
+    /// folder), worked out once when the window opens.
+    storage_note: Option<&'static str>,
 }
 
 impl App {
@@ -682,7 +685,6 @@ impl App {
         Self {
             logo,
             action,
-            target,
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             overwrite: false,
@@ -703,6 +705,10 @@ impl App {
             stage: Stage::Form(FormStatus::Idle),
             test: TestState::Idle,
             suggested: false,
+            storage_note: (action == Action::Encrypt)
+                .then(|| radlock::wipe::storage_note(&target))
+                .flatten(),
+            target,
         }
     }
 
@@ -1156,8 +1162,8 @@ impl App {
                     "Delete the original after encrypting",
                 )
                 .on_hover_text(
-                    "Deleted only after the encrypted copy is written and verified.\n\
-                         Permanent: skips the Recycle Bin. A normal delete, not a secure wipe.",
+                    "Only after the encrypted copy is written and verified. The original \
+                     is overwritten, then deleted. Permanent: skips the Recycle Bin.",
                 );
             }
         });
@@ -1168,8 +1174,12 @@ impl App {
                 banner_title(ui, Tone::Warn, "The original will be permanently deleted");
                 body_text(
                     ui,
-                    "It skips the Recycle Bin. Make sure you remember the password.",
+                    "It's overwritten, then deleted, skipping the Recycle Bin. Make sure \
+                     you remember the password.",
                 );
+                if let Some(note) = self.storage_note {
+                    ui.label(RichText::new(note).small().color(palette::TEXT_FAINT));
+                }
             });
         }
 

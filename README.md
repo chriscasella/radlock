@@ -77,7 +77,8 @@ Argon2id).
 - **Instant password changes.** Changing a password (or adding or removing a keyfile)
   rewrites only the file's small header, so it takes a moment even for a 20 GB file.
 - **Optional "delete original".** The original is removed only after the encrypted
-  copy has been written *and* verified to decrypt correctly.
+  copy has been written *and* verified to decrypt correctly, and it's overwritten
+  before it's deleted.
 - **Tamper detection.** If an encrypted file is modified, truncated, or corrupted in any
   way, decryption fails instead of handing you damaged data (unless it has recovery data
   and the damage is small enough to repair).
@@ -246,7 +247,7 @@ Edit, add, or delete files as you like. When you're done, click **Close and Encr
   flashes an error listing those files. Close them and click again.
 - Otherwise your changes are encrypted back into `Photos.radlock` with the same password
   (and keyfile),
-  the new file is verified, and the decrypted folder is deleted.
+  the new file is verified, and the decrypted folder is overwritten and deleted.
 
 If you close the window while the folder is unlocked, Radlock asks whether to
 **Close and Encrypt**, **Leave decrypted**, or go **Back**. It won't silently leave your
@@ -306,7 +307,7 @@ The technical details are under [Recovery data layout](#recovery-data-layout).
 |--------|--------------|
 | Show / Hide | Reveals or hides what you've typed |
 | Overwrite output if it already exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
-| Delete the original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
+| Delete the original after encrypting | Remove the original after the encrypted copy is verified. It's overwritten first, then deleted, skipping the Recycle Bin. |
 | Also require a keyfile | Decrypting will need this exact file as well as the password. See [Keyfiles](#keyfiles). |
 | Add recovery data | About 6% larger; small damage can be repaired when decrypting. See [Recovery data](#recovery-data). |
 | Change this file's password… | (Decrypt window) Change the password or keyfile without re-encrypting. |
@@ -360,7 +361,7 @@ radlock passphrase
 |------|---------|
 | `-o`, `--output` | Where to write. Default: add `.radlock` when encrypting, remove it when decrypting. |
 | `-f`, `--force` | Overwrite an existing output file. |
-| `--delete-original` | Delete the original after the encrypted copy is written and verified. |
+| `--delete-original` | Overwrite and delete the original after the encrypted copy is written and verified. |
 | `--keyfile` | Also require this file (encrypt), or supply it (decrypt / change-password). |
 | `--recovery` | Add recovery data when encrypting (about 6% larger). |
 | `--no-compress` | Don't compress when encrypting (by default Radlock compresses when it helps). |
@@ -397,10 +398,15 @@ Run `radlock --help` or `radlock <command> --help` for details.
   harmless; if it matters to you, use `--no-compress`.
 - **Malware or someone with access to your unlocked computer.** While a folder is
   decrypted, its files are ordinary files on disk.
-- **Leftover copies.** Deleting the original is a normal delete, not a secure wipe.
-  On SSDs in particular, deleted data may be recoverable with forensic tools. For the
-  strongest protection, create sensitive files inside an encrypted folder session from
-  the start, or use full-disk encryption (BitLocker) as well.
+- **Every leftover copy.** When Radlock deletes an original (or an unlocked folder), it
+  overwrites each file with random data first. On hard drives and most USB sticks that
+  erases it. But SSDs move data around internally, cloud folders (OneDrive, Dropbox)
+  keep earlier versions, and backups and shadow copies have their own copies, so old
+  data can survive there; the window tells you when you're on an SSD or in a cloud
+  folder. Files with other hard links are deleted without being overwritten, so the
+  other names keep their data. For the strongest protection, create sensitive files
+  inside an encrypted folder session from the start, or use full-disk encryption
+  (BitLocker) as well.
 - **Forgetting your password.** There is no backdoor and no recovery.
 
 ### Under the hood
@@ -702,6 +708,7 @@ src/
 ├── ops.rs        encrypt / decrypt / verify / change password / relock / delete-original
 ├── passphrase.rs random passphrases (EFF large wordlist)
 ├── compress.rs   automatic zstd compression: sampling, encoder and decoder limits
+├── wipe.rs       overwrite-then-delete for originals; SSD and cloud folder checks
 ├── shell.rs      Windows Explorer integration
 ├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types

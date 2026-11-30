@@ -13,6 +13,7 @@ pub mod recovery;
 #[cfg(windows)]
 pub mod shell;
 pub mod stream;
+pub mod wipe;
 
 pub use compress::Compression;
 pub use error::{Error, Result};

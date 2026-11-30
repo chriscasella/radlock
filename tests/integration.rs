@@ -1522,3 +1522,38 @@ mod compression {
         ));
     }
 }
+
+/// "Delete the original" overwrites before deleting, but never through other names.
+mod overwrite_before_delete {
+    use super::*;
+
+    #[test]
+    fn a_hard_linked_original_keeps_its_other_name_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("report.txt");
+        let other = dir.path().join("also-report.txt");
+        fs::write(&original, data(5000)).unwrap();
+        fs::hard_link(&original, &other).unwrap();
+        let enc = radlock::encrypt_and_delete(&original, None, &pw(), &opts()).unwrap();
+        assert!(!original.exists());
+        assert_eq!(fs::read(&other).unwrap(), data(5000));
+        let out = dir.path().join("out.txt");
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data(5000));
+    }
+
+    #[test]
+    fn deleting_leaves_no_temporary_files_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir_all(folder.join("2025")).unwrap();
+        fs::write(folder.join("2025/a.jpg"), data(70_000)).unwrap();
+        fs::write(folder.join("b.jpg"), data(10)).unwrap();
+        radlock::encrypt_and_delete(&folder, None, &pw(), &opts()).unwrap();
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["Photos.radlock"]);
+    }
+}

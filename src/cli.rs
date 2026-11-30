@@ -21,8 +21,9 @@ pub enum Command {
         /// Overwrite the output if it already exists
         #[arg(short, long)]
         force: bool,
-        /// Delete the original after the encrypted copy is written and verified
-        /// (normal delete, not a secure wipe; skips the Recycle Bin)
+        /// Delete the original after the encrypted copy is written and verified. It's
+        /// overwritten first (best effort on SSDs and cloud folders); skips the
+        /// Recycle Bin
         #[arg(long)]
         delete_original: bool,
         /// Also require this file to decrypt (any file; it must stay byte-for-byte
