@@ -1,6 +1,8 @@
 use radlock::header::header_len;
 use radlock::stream::TAG_LEN;
-use radlock::{decrypt_path, encrypt_path, Credentials, EncryptOptions, Error, KdfParams};
+use radlock::{
+    decrypt_path, encrypt_path, Compression, Credentials, EncryptOptions, Error, KdfParams,
+};
 use std::fs;
 use std::path::Path;
 
@@ -13,7 +15,9 @@ fn pw() -> Credentials {
 }
 const CHUNK: u32 = 1024;
 
-/// Cheap Argon2 settings and small chunks so tests are fast and multi-chunk.
+/// Cheap Argon2 settings and small chunks so tests are fast and multi-chunk. No
+/// compression, so the body is the plaintext's size and byte offsets are predictable;
+/// the `compression` module covers compressed files.
 fn opts() -> EncryptOptions {
     EncryptOptions {
         kdf: KdfParams {
@@ -24,6 +28,7 @@ fn opts() -> EncryptOptions {
         chunk_size: CHUNK,
         force: false,
         recovery: false,
+        compression: Compression::Never,
     }
 }
 
@@ -914,6 +919,21 @@ mod recovery_data {
     }
 
     #[test]
+    fn verify_reports_repairable_damage_without_changing_the_file() {
+        let (_dir, enc) = encrypted_r(100 * CHUNK as usize);
+        flip(&enc, &[chunk_at(3) + 2, chunk_at(70) + 9]);
+        let before = fs::read(&enc).unwrap();
+        let v = radlock::verify(&enc, &pw()).unwrap();
+        assert_eq!((v.repaired_chunks, v.used_header_copy), (2, false));
+        assert!(v.was_repaired());
+        assert_eq!(fs::read(&enc).unwrap(), before, "verify must not write");
+
+        // Chunk 3 plus four more makes five in group 0: one more than can be rebuilt.
+        flip(&enc, &[chunk_at(4), chunk_at(5), chunk_at(6), chunk_at(7)]);
+        assert!(matches!(radlock::verify(&enc, &pw()), Err(Error::Unrepairable)));
+    }
+
+    #[test]
     fn five_damaged_chunks_in_one_group_is_too_many() {
         let (dir, enc) = encrypted_r(100 * CHUNK as usize);
         flip(&enc, &[chunk_at(1), chunk_at(2), chunk_at(3), chunk_at(4), chunk_at(5)]);
@@ -1177,5 +1197,363 @@ mod combined_items {
         let out = dir.path().join("bundle.radlock");
         assert!(matches!(encrypt_items(&items, &out, &pw(), &opts()), Err(Error::FolderHasLinks(_))));
         assert!(!out.exists());
+    }
+}
+
+/// Files written by a later version may carry key slot types this version doesn't know.
+mod newer_slot_types {
+    use super::*;
+    use radlock::header::{read_header, AnyHeader, Slot, SLOT_LEN};
+
+    /// Rewrites `enc` with an extra slot of `kind` in front of its own. The body
+    /// authenticates only the header's fixed part, so it is reused byte for byte.
+    fn add_unknown_slot(enc: &Path, kind: u8) -> [u8; SLOT_LEN] {
+        let bytes = fs::read(enc).unwrap();
+        let mut r = bytes.as_slice();
+        let AnyHeader::V2(mut h) = read_header(&mut r).unwrap() else {
+            panic!("expected v2")
+        };
+        let mut raw = [0xC3; SLOT_LEN];
+        raw[0] = kind;
+        h.slots.insert(0, Slot::Unknown(Box::new(raw)));
+        let mut out = h.to_bytes();
+        out.extend_from_slice(r);
+        fs::write(enc, out).unwrap();
+        raw
+    }
+
+    fn encrypted() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        let original = data(3 * CHUNK as usize + 9);
+        fs::write(&plain, &original).unwrap();
+        let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        (dir, enc, original)
+    }
+
+    #[test]
+    fn file_still_opens_with_the_password() {
+        let (dir, enc, original) = encrypted();
+        add_unknown_slot(&enc, 42);
+        assert!(!radlock::needs_keyfile(&enc).unwrap());
+        let out = dir.path().join("out.bin");
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn changing_the_password_keeps_the_unknown_slot() {
+        let (dir, enc, original) = encrypted();
+        let raw = add_unknown_slot(&enc, 42);
+        let new = Credentials::password(b"another password");
+        radlock::change_credentials(&enc, &pw(), &new).unwrap();
+
+        let AnyHeader::V2(h) = read_header(&mut fs::File::open(&enc).unwrap()).unwrap() else {
+            panic!("expected v2")
+        };
+        assert_eq!(h.slots[0], Slot::Unknown(Box::new(raw)));
+        let out = dir.path().join("out.bin");
+        decrypt_path(&enc, Some(&out), &new, false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn only_unknown_slots_asks_for_a_newer_version() {
+        let (dir, enc, _) = encrypted();
+        add_unknown_slot(&enc, 42);
+        // Replace the password slot (now second) with another unknown one.
+        let mut bytes = fs::read(&enc).unwrap();
+        let second = radlock::header::FIXED_LEN + 1 + SLOT_LEN;
+        bytes[second] = 43;
+        fs::write(&enc, bytes).unwrap();
+        let out = dir.path().join("out.bin");
+        assert!(matches!(
+            decrypt_path(&enc, Some(&out), &pw(), false),
+            Err(Error::NeedsNewerVersion)
+        ));
+        assert!(!out.exists());
+    }
+}
+
+mod verify {
+    use super::*;
+    use radlock::verify;
+
+    fn encrypted(len: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        fs::write(&plain, data(len)).unwrap();
+        let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        (dir, enc)
+    }
+
+    fn entries(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn intact_file_passes_and_nothing_is_written() {
+        let (dir, enc) = encrypted(5 * CHUNK as usize + 3);
+        let v = verify(&enc, &pw()).unwrap();
+        assert!(!v.was_repaired());
+        assert_eq!(entries(dir.path()), 1, "only the .radlock file");
+    }
+
+    #[test]
+    fn wrong_password_fails() {
+        let (_dir, enc) = encrypted(100);
+        assert!(matches!(
+            verify(&enc, &Credentials::password(b"wrong")),
+            Err(Error::Authentication)
+        ));
+    }
+
+    #[test]
+    fn damage_anywhere_in_the_body_fails() {
+        let len = 5 * CHUNK as usize;
+        let (_dir, enc) = encrypted(len);
+        let mut b = fs::read(&enc).unwrap();
+        let last = b.len() - 1;
+        b[last] ^= 1; // the final chunk's tag
+        fs::write(&enc, &b).unwrap();
+        assert!(matches!(verify(&enc, &pw()), Err(Error::Authentication)));
+    }
+
+    #[test]
+    fn truncation_fails() {
+        let (_dir, enc) = encrypted(5 * CHUNK as usize);
+        let b = fs::read(&enc).unwrap();
+        fs::write(&enc, &b[..b.len() - (CHUNK as usize + TAG_LEN)]).unwrap();
+        assert!(verify(&enc, &pw()).is_err());
+    }
+
+    #[test]
+    fn folders_verify_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.txt"), b"alpha").unwrap();
+        let enc = encrypt_path(&folder, None, &pw(), &opts()).unwrap();
+        assert!(!verify(&enc, &pw()).unwrap().was_repaired());
+    }
+}
+
+mod compression {
+    use super::*;
+    use radlock::header::{read_header, AnyHeader};
+
+    /// Deterministic bytes that don't compress (xorshift).
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn text(len: usize) -> Vec<u8> {
+        "Dear diary, today the padlock held. "
+            .bytes()
+            .cycle()
+            .take(len)
+            .collect()
+    }
+
+    fn auto() -> EncryptOptions {
+        EncryptOptions {
+            compression: Compression::Auto,
+            ..opts()
+        }
+    }
+
+    fn is_compressed(enc: &Path) -> bool {
+        match read_header(&mut fs::File::open(enc).unwrap()).unwrap() {
+            AnyHeader::V2(h) => h.compressed,
+            AnyHeader::V1(..) => false,
+        }
+    }
+
+    fn encrypt_bytes(dir: &Path, bytes: &[u8], o: &EncryptOptions) -> std::path::PathBuf {
+        let plain = dir.join("a.bin");
+        fs::write(&plain, bytes).unwrap();
+        encrypt_path(&plain, Some(&dir.join("a.radlock")), &pw(), o).unwrap()
+    }
+
+    fn decrypts_to(enc: &Path, expected: &[u8]) {
+        let out = enc.with_extension("out");
+        decrypt_path(enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), expected);
+        fs::remove_file(out).unwrap();
+    }
+
+    #[test]
+    fn text_is_compressed_automatically_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = text(300_000);
+        let enc = encrypt_bytes(dir.path(), &original, &auto());
+        assert!(is_compressed(&enc));
+        assert!(fs::metadata(&enc).unwrap().len() < original.len() as u64 / 10);
+        decrypts_to(&enc, &original);
+    }
+
+    #[test]
+    fn noise_and_tiny_files_are_not_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        for original in [noise(300_000), b"hi".to_vec(), Vec::new()] {
+            let enc = encrypt_bytes(dir.path(), &original, &auto());
+            assert!(!is_compressed(&enc), "len {}", original.len());
+            decrypts_to(&enc, &original);
+            fs::remove_file(enc).unwrap();
+        }
+    }
+
+    #[test]
+    fn never_and_always_override_the_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = text(50_000);
+        let never = EncryptOptions {
+            compression: Compression::Never,
+            ..auto()
+        };
+        let enc = encrypt_bytes(dir.path(), &t, &never);
+        assert!(!is_compressed(&enc));
+        fs::remove_file(&enc).unwrap();
+
+        let n = noise(50_000);
+        let always = EncryptOptions {
+            compression: Compression::Always,
+            ..auto()
+        };
+        let enc = encrypt_bytes(dir.path(), &n, &always);
+        assert!(is_compressed(&enc));
+        decrypts_to(&enc, &n);
+    }
+
+    #[test]
+    fn folders_and_combined_items_compress_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Notes");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("a.txt"), text(400_000)).unwrap();
+        fs::write(folder.join("sub/b.txt"), text(2_000_000)).unwrap();
+        fs::write(folder.join("noise.bin"), noise(10_000)).unwrap();
+        let enc = encrypt_path(&folder, None, &pw(), &auto()).unwrap();
+        assert!(is_compressed(&enc));
+        let out = dir.path().join("restored");
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(out.join("sub/b.txt")).unwrap(), text(2_000_000));
+        assert_eq!(fs::read(out.join("noise.bin")).unwrap(), noise(10_000));
+
+        let combined = dir.path().join("both.radlock");
+        let items = [folder.clone(), dir.path().join("restored")];
+        radlock::encrypt_items(&items, &combined, &pw(), &auto()).unwrap();
+        assert!(is_compressed(&combined));
+        let out = dir.path().join("both");
+        decrypt_path(&combined, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(out.join("Notes/a.txt")).unwrap(), text(400_000));
+    }
+
+    #[test]
+    fn works_with_recovery_data_and_repairs_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = text(500_000);
+        let o = EncryptOptions {
+            recovery: true,
+            ..auto()
+        };
+        let enc = encrypt_bytes(dir.path(), &original, &o);
+        assert!(is_compressed(&enc));
+        let mut b = fs::read(&enc).unwrap();
+        b[HEADER_LEN + 10] ^= 0x40; // first chunk
+        fs::write(&enc, b).unwrap();
+        let v = radlock::verify(&enc, &pw()).unwrap();
+        assert_eq!(v.repaired_chunks, 1);
+        decrypts_to(&enc, &original);
+    }
+
+    #[test]
+    fn password_change_keeps_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = text(100_000);
+        let enc = encrypt_bytes(dir.path(), &original, &auto());
+        let new = Credentials::password(b"new password here");
+        radlock::change_credentials(&enc, &pw(), &new).unwrap();
+        assert!(is_compressed(&enc));
+        let out = dir.path().join("out");
+        decrypt_path(&enc, Some(&out), &new, false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn clearing_the_flag_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = encrypt_bytes(dir.path(), &text(100_000), &auto());
+        let mut b = fs::read(&enc).unwrap();
+        b[7] = 0; // pretend it isn't compressed
+        fs::write(&enc, b).unwrap();
+        let out = dir.path().join("out");
+        assert!(matches!(
+            decrypt_path(&enc, Some(&out), &pw(), false),
+            Err(Error::Authentication)
+        ));
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn verify_and_tamper_detection_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = encrypt_bytes(dir.path(), &text(200_000), &auto());
+        assert!(!radlock::verify(&enc, &pw()).unwrap().was_repaired());
+        let mut b = fs::read(&enc).unwrap();
+        let mid = b.len() / 2;
+        b[mid] ^= 1;
+        fs::write(&enc, &b).unwrap();
+        assert!(matches!(radlock::verify(&enc, &pw()), Err(Error::Authentication)));
+        let out = dir.path().join("out");
+        assert!(matches!(
+            decrypt_path(&enc, Some(&out), &pw(), false),
+            Err(Error::Authentication)
+        ));
+    }
+}
+
+/// "Delete the original" overwrites before deleting, but never through other names.
+mod overwrite_before_delete {
+    use super::*;
+
+    #[test]
+    fn a_hard_linked_original_keeps_its_other_name_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("report.txt");
+        let other = dir.path().join("also-report.txt");
+        fs::write(&original, data(5000)).unwrap();
+        fs::hard_link(&original, &other).unwrap();
+        let enc = radlock::encrypt_and_delete(&original, None, &pw(), &opts()).unwrap();
+        assert!(!original.exists());
+        assert_eq!(fs::read(&other).unwrap(), data(5000));
+        let out = dir.path().join("out.txt");
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data(5000));
+    }
+
+    #[test]
+    fn deleting_leaves_no_temporary_files_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir_all(folder.join("2025")).unwrap();
+        fs::write(folder.join("2025/a.jpg"), data(70_000)).unwrap();
+        fs::write(folder.join("b.jpg"), data(10)).unwrap();
+        radlock::encrypt_and_delete(&folder, None, &pw(), &opts()).unwrap();
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["Photos.radlock"]);
     }
 }

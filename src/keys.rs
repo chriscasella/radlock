@@ -14,7 +14,8 @@
 
 use crate::error::{Error, Result};
 use crate::header::{
-    random, Header, KdfParams, Slot, SlotKind, FIXED_LEN, KEY_LEN, SLOT_AUTH_LEN, WRAPPED_KEY_LEN,
+    random, Header, KdfParams, PasswordSlot, Slot, SlotKind, FIXED_LEN, KEY_LEN, SLOT_AUTH_LEN,
+    WRAPPED_KEY_LEN,
 };
 use crate::kdf::argon2id;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -145,7 +146,7 @@ pub fn new_slot(
     data_key: &[u8; KEY_LEN],
 ) -> Result<Slot> {
     kdf.validate()?;
-    let mut slot = Slot {
+    let mut slot = PasswordSlot {
         kind: creds.slot_kind(),
         kdf,
         salt: random()?,
@@ -163,10 +164,14 @@ pub fn new_slot(
         )
         .map_err(|_| Error::Kdf("key wrapping failed".into()))?;
     slot.wrapped_key.copy_from_slice(&sealed);
-    Ok(slot)
+    Ok(Slot::Password(slot))
 }
 
-fn try_slot(creds: &Credentials, slot: &Slot, fixed: &[u8; FIXED_LEN]) -> Result<Option<Key>> {
+fn try_slot(
+    creds: &Credentials,
+    slot: &PasswordSlot,
+    fixed: &[u8; FIXED_LEN],
+) -> Result<Option<Key>> {
     let kek = creds.kek(&slot.kdf, &slot.salt)?;
     let opened = XChaCha20Poly1305::new(kek.as_ref().into()).decrypt(
         (&slot.wrap_nonce).into(),
@@ -183,12 +188,16 @@ fn try_slot(creds: &Credentials, slot: &Slot, fixed: &[u8; FIXED_LEN]) -> Result
     }))
 }
 
-/// Unwraps the data key. Only slots of the matching kind are tried, so a missing or
-/// unexpected keyfile is reported without running Argon2. Returns the index of the
-/// slot that opened.
+/// Unwraps the data key. Only password slots of the matching kind are tried, so a
+/// missing or unexpected keyfile is reported without running Argon2. Returns the index
+/// of the slot that opened.
 pub fn unlock(creds: &Credentials, header: &Header) -> Result<(usize, Key)> {
+    if header.password_slots().next().is_none() {
+        // Only slot types from a later version: nothing here can open it.
+        return Err(Error::NeedsNewerVersion);
+    }
     let want = creds.slot_kind();
-    if !header.slots.iter().any(|s| s.kind == want) {
+    if !header.password_slots().any(|(_, s)| s.kind == want) {
         return Err(if creds.has_keyfile() {
             Error::KeyfileNotUsed
         } else {
@@ -196,7 +205,7 @@ pub fn unlock(creds: &Credentials, header: &Header) -> Result<(usize, Key)> {
         });
     }
     let fixed = header.fixed_bytes();
-    for (i, slot) in header.slots.iter().enumerate() {
+    for (i, slot) in header.password_slots() {
         if slot.kind == want {
             if let Some(key) = try_slot(creds, slot, &fixed)? {
                 return Ok((i, key));
@@ -283,6 +292,20 @@ mod tests {
                 "byte {i}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_slots_are_skipped() {
+        let c = Credentials::password(b"pw");
+        let (mut h, dek) = header_for(&c);
+        let mut raw = [0x5A; crate::header::SLOT_LEN];
+        raw[0] = 9;
+        h.slots.insert(0, Slot::Unknown(Box::new(raw)));
+        let (i, got) = unlock(&c, &h).unwrap();
+        assert_eq!((i, *got), (1, *dek));
+
+        h.slots.remove(1);
+        assert!(matches!(unlock(&c, &h), Err(Error::NeedsNewerVersion)));
     }
 
     #[test]

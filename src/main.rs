@@ -3,7 +3,7 @@ mod cli;
 use clap::Parser;
 use cli::{Cli, Command};
 use radlock::{
-    change_credentials, encrypt_and_delete, encrypt_path, keyfile_hash,
+    change_credentials, encrypt_and_delete, encrypt_path, keyfile_hash, Compression,
     Credentials, EncryptOptions, Error, Result,
 };
 use std::path::Path;
@@ -54,6 +54,7 @@ fn run(cli: Cli) -> Result<()> {
             delete_original,
             keyfile,
             recovery,
+            no_compress,
         } => {
             // Hash the keyfile before prompting, so a bad path fails fast.
             let keyfile = keyfile.as_deref().map(keyfile_hash).transpose()?;
@@ -65,6 +66,11 @@ fn run(cli: Cli) -> Result<()> {
             let opts = EncryptOptions {
                 force,
                 recovery,
+                compression: if no_compress {
+                    Compression::Never
+                } else {
+                    Compression::Auto
+                },
                 ..Default::default()
             };
             eprintln!("Encrypting...");
@@ -103,6 +109,33 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("Consider encrypting it again onto healthy storage.");
             }
         }
+        Command::Verify { input, keyfile } => {
+            if keyfile.is_none() && radlock::needs_keyfile(&input)? {
+                return Err(Error::KeyfileRequired);
+            }
+            let pw = prompt("Password: ")?;
+            let creds = credentials(&pw, keyfile.as_deref())?;
+            eprintln!("Checking...");
+            let v = radlock::verify(&input, &creds)?;
+            if v.was_repaired() {
+                if v.repaired_chunks > 0 {
+                    eprintln!(
+                        "{} damaged block(s) can be repaired with the file's recovery data.",
+                        v.repaired_chunks
+                    );
+                }
+                if v.used_header_copy {
+                    eprintln!("The file's header is damaged; its backup copy works.");
+                }
+                eprintln!(
+                    "OK: {} opens, but consider decrypting it and encrypting it again onto \
+                     healthy storage.",
+                    input.display()
+                );
+            } else {
+                eprintln!("OK: {} opens and is intact.", input.display());
+            }
+        }
         Command::ChangePassword {
             input,
             keyfile,
@@ -134,6 +167,16 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!(
                 "Password changed{}.",
                 if new.has_keyfile() { " (keyfile required)" } else { "" }
+            );
+        }
+        Command::Passphrase { words } => {
+            let words = words as usize;
+            let p = radlock::passphrase::generate(words)?;
+            // The passphrase goes to stdout (so it can be piped); the note to stderr.
+            println!("{}", p.as_str());
+            eprintln!(
+                "{words} words, about {:.0} bits. Save it in your password manager.",
+                radlock::passphrase::entropy_bits(words).floor()
             );
         }
         #[cfg(windows)]

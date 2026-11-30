@@ -15,7 +15,7 @@ mod batch;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
     change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
-    relock_folder, Credentials, EncryptOptions, Error, PayloadKind,
+    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Verified,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -311,6 +311,77 @@ fn label_with_toggle(ui: &mut Ui, label: &str, shown: &mut bool) {
     });
 }
 
+/// Label row for choosing a new password: "Suggest" (a random passphrase) and, if
+/// `shown` is given, Show/Hide. Returns true when Suggest was clicked.
+fn new_password_label(ui: &mut Ui, label: &str, shown: Option<&mut bool>) -> bool {
+    let mut suggest = false;
+    ui.horizontal(|ui| {
+        field_label(ui, label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(shown) = shown {
+                if link_button(ui, if *shown { "Hide" } else { "Show" }).clicked() {
+                    *shown = !*shown;
+                }
+                ui.label(RichText::new("\u{00b7}").small().color(palette::TEXT_FAINT));
+            }
+            suggest = link_button(ui, "Suggest")
+                .on_hover_text("Fill in a random passphrase of six words")
+                .clicked();
+        });
+    });
+    suggest
+}
+
+/// A fresh random passphrase for the password fields, or None if the system's random
+/// number generator failed (practically never; the user can still type one).
+fn suggested_passphrase() -> Option<Zeroizing<String>> {
+    radlock::passphrase::generate(radlock::passphrase::DEFAULT_WORDS).ok()
+}
+
+/// Shown under the fields after Suggest, until the password is edited.
+fn suggested_note(ui: &mut Ui) {
+    ui.label(
+        RichText::new("Random passphrase. Save it in your password manager first: it can't be recovered.")
+            .small()
+            .color(palette::WARN),
+    );
+}
+
+/// The "More options" toggle. When closed, it lists what's switched on inside, so a
+/// setting is never hidden. Returns true when clicked.
+fn more_options_toggle(ui: &mut Ui, open: bool, active: &[&str]) -> bool {
+    let mut text = "More options".to_string();
+    if !open && !active.is_empty() {
+        text.push_str(&format!(" \u{00b7} {}", active.join(", ")));
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        // egui's own collapsing arrow: drawn, so it doesn't depend on the font.
+        let (_, icon) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+        egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+        let label = ui.add(
+            egui::Button::new(RichText::new(text).color(palette::TEXT_DIM))
+                .frame(false)
+                .min_size(egui::vec2(0.0, 22.0)),
+        );
+        icon.clicked() || label.clicked()
+    })
+    .inner
+}
+
+/// Shown only when the output already exists: says so, with the checkbox to replace it.
+fn replace_existing(ui: &mut Ui, existing: &Path, replace: &mut bool) {
+    ui.label(
+        RichText::new(format!(
+            "A file named \u{201c}{}\u{201d} already exists here.",
+            display_name(existing)
+        ))
+        .small()
+        .color(palette::WARN),
+    );
+    checkbox(ui, replace, "Replace it");
+}
+
 /// A keyfile chooser: the chosen file's name, Clear, and Browse… (files can also be
 /// dropped onto the window).
 fn keyfile_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) {
@@ -367,8 +438,8 @@ fn friendly_error(e: &Error) -> String {
             display_name(path)
         ),
         Error::OutputExists(path) => format!(
-            "\u{201c}{}\u{201d} already exists in this folder. Tick \u{201c}Overwrite \
-             output if it already exists\u{201d} to replace it.",
+            "\u{201c}{}\u{201d} already exists in this folder. Tick \u{201c}Replace \
+             it\u{201d} to overwrite it.",
             display_name(path)
         ),
         other => other.to_string(),
@@ -526,6 +597,31 @@ fn repair_notes(d: &radlock::ops::Decrypted) -> Vec<String> {
     notes
 }
 
+/// What "Test file" found, for files that open: what recovery data would repair.
+fn verify_notes(v: &Verified) -> Vec<String> {
+    let mut notes = Vec::new();
+    if v.repaired_chunks > 0 {
+        notes.push(format!(
+            "{} damaged part(s) can be repaired with the file's recovery data.",
+            v.repaired_chunks
+        ));
+    }
+    if v.used_header_copy {
+        notes.push("The file's header is damaged, but its backup copy works.".into());
+    }
+    if v.was_repaired() {
+        notes.push("Consider decrypting it and encrypting it again onto healthy storage.".into());
+    }
+    notes
+}
+
+/// "Test file" in the decrypt window: checks the file without writing anything.
+enum TestState {
+    Idle,
+    Running(Receiver<Result<Verified, Error>>),
+    Done(Result<Verified, String>),
+}
+
 /// Which form the decrypt window shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -605,6 +701,14 @@ struct App {
     focus_requested: bool,
     allow_close: bool,
     stage: Stage,
+    test: TestState,
+    /// The new password was filled in by Suggest and hasn't been edited since.
+    suggested: bool,
+    /// Encrypting: why overwriting the original may not erase every copy (SSD, cloud
+    /// folder), worked out once when the window opens.
+    storage_note: Option<&'static str>,
+    /// Encrypting: "More options" (keyfile, recovery data) is expanded.
+    more_open: bool,
 }
 
 impl App {
@@ -618,7 +722,6 @@ impl App {
         Self {
             logo,
             action,
-            target,
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             overwrite: false,
@@ -637,7 +740,34 @@ impl App {
             focus_requested: false,
             allow_close: false,
             stage: Stage::Form(FormStatus::Idle),
+            test: TestState::Idle,
+            suggested: false,
+            storage_note: (action == Action::Encrypt)
+                .then(|| radlock::wipe::storage_note(&target))
+                .flatten(),
+            more_open: false,
+            target,
         }
+    }
+
+    fn testing(&self) -> bool {
+        matches!(self.test, TestState::Running(_))
+    }
+
+    fn start_test_job(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let target = self.target.clone();
+        let password = self.password.clone();
+        let keyfile = self.wants_keyfile().then(|| self.keyfile.clone()).flatten();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = credentials(&password, keyfile.as_deref())
+                .and_then(|creds| radlock::verify(&target, &creds));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.stage = Stage::Form(FormStatus::Idle);
+        self.test = TestState::Running(rx);
     }
 
     /// The keyfile the main form will use, if any.
@@ -795,6 +925,11 @@ impl App {
 
     /// Moves finished background work into the UI state.
     fn poll_jobs(&mut self, ctx: &egui::Context) {
+        if let TestState::Running(rx) = &self.test {
+            if let Ok(result) = rx.try_recv() {
+                self.test = TestState::Done(result.map_err(|e| friendly_error(&e)));
+            }
+        }
         match &mut self.stage {
             Stage::Form(FormStatus::Working(rx)) => {
                 let Ok(result) = rx.try_recv() else { return };
@@ -912,6 +1047,7 @@ impl App {
             Stage::Form(FormStatus::Working(_)) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
+            // A test writes nothing, so closing mid-test is harmless; let it go.
             Stage::Unlocked(s) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if s.job.is_none() {
@@ -942,11 +1078,23 @@ impl App {
             Some(&self.target),
         );
 
-        let working = matches!(self.stage, Stage::Form(FormStatus::Working(_)));
+        let working =
+            matches!(self.stage, Stage::Form(FormStatus::Working(_))) || self.testing();
         let mut submit = false;
 
         ui.add_enabled_ui(!working, |ui| {
-            label_with_toggle(ui, "Password", &mut self.show_password);
+            if self.action == Action::Encrypt {
+                if new_password_label(ui, "Password", Some(&mut self.show_password)) {
+                    if let Some(p) = suggested_passphrase() {
+                        self.password = p.clone();
+                        self.confirm = p;
+                        self.show_password = true;
+                        self.suggested = true;
+                    }
+                }
+            } else {
+                label_with_toggle(ui, "Password", &mut self.show_password);
+            }
             let hint = match self.action {
                 Action::Encrypt => "Choose a password",
                 Action::Decrypt => "Enter the password",
@@ -959,6 +1107,11 @@ impl App {
             if !self.focus_requested {
                 pw.request_focus();
                 self.focus_requested = true;
+            }
+            if pw.changed() {
+                // A test result is about the password it was run with.
+                self.test = TestState::Idle;
+                self.suggested = false;
             }
             let mut enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
@@ -987,6 +1140,9 @@ impl App {
                     };
                     ui.label(RichText::new(text).small().color(color));
                 }
+                if self.suggested {
+                    suggested_note(ui);
+                }
             }
             submit |= enter;
 
@@ -996,46 +1152,27 @@ impl App {
 
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            if self.action == Action::Encrypt {
-                checkbox(ui, &mut self.use_keyfile, "Also require a keyfile").on_hover_text(
-                    "Any file (a photo, a document, a file on a USB stick). Both the \
-                     password and that exact file will be needed to decrypt.",
-                );
-                if self.use_keyfile {
-                    keyfile_row(ui, "Keyfile", &mut self.keyfile);
-                    if self.validation_error() == Some(KEYFILE_INSIDE_TARGET) {
-                        error_note(ui, KEYFILE_INSIDE_TARGET);
-                    }
-                    keyfile_warning(ui);
-                    ui.add_space(2.0);
-                }
-                checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
-                    "About 6% larger. Lets Radlock repair small damage, like a few bad \
-                     sectors on a USB stick or disc, and keeps a backup copy of the \
-                     file's header.",
-                );
-            }
-            if self.decrypts_folder {
+            let output = match self.action {
+                Action::Encrypt => radlock::ops::default_encrypt_output(&self.target),
+                Action::Decrypt => radlock::ops::default_decrypt_output(&self.target),
+            };
+            let existing = output.ok().filter(|o| o.exists());
+            match &existing {
                 // Existing folders are never replaced; say where it will go instead.
-                if let Ok(out) = radlock::ops::default_decrypt_output(&self.target) {
-                    if out.exists() {
-                        ui.label(
-                            RichText::new(format!(
-                                "A folder named \"{}\" already exists here, so this will be                                  decrypted to \"{}\".",
-                                display_name(&out),
-                                display_name(&free_path(&out))
-                            ))
-                            .small()
-                            .color(palette::TEXT_DIM),
-                        );
-                    }
+                Some(out) if self.decrypts_folder => {
+                    ui.label(
+                        RichText::new(format!(
+                            "A folder named \u{201c}{}\u{201d} already exists here, so this \
+                             will be decrypted to \u{201c}{}\u{201d}.",
+                            display_name(out),
+                            display_name(&free_path(out))
+                        ))
+                        .small()
+                        .color(palette::TEXT_DIM),
+                    );
                 }
-            } else {
-                checkbox(
-                    ui,
-                    &mut self.overwrite,
-                    "Overwrite output if it already exists",
-                );
+                Some(out) => replace_existing(ui, out, &mut self.overwrite),
+                None => {}
             }
             if self.action == Action::Encrypt {
                 checkbox(
@@ -1044,9 +1181,45 @@ impl App {
                     "Delete the original after encrypting",
                 )
                 .on_hover_text(
-                    "Deleted only after the encrypted copy is written and verified.\n\
-                         Permanent: skips the Recycle Bin. A normal delete, not a secure wipe.",
+                    "Only after the encrypted copy is written and verified. The original \
+                     is overwritten, then deleted. Permanent: skips the Recycle Bin.",
                 );
+
+                let mut active = Vec::new();
+                if self.use_keyfile {
+                    active.push("keyfile");
+                }
+                if self.recovery {
+                    active.push("recovery data");
+                }
+                ui.add_space(2.0);
+                if more_options_toggle(ui, self.more_open, &active) {
+                    self.more_open = !self.more_open;
+                }
+                if self.more_open {
+                    ui.indent("more_options", |ui| {
+                        checkbox(ui, &mut self.use_keyfile, "Also require a keyfile")
+                            .on_hover_text(
+                                "Any file (a photo, a document, a file on a USB stick). \
+                                 Both the password and that exact file will be needed to \
+                                 decrypt.",
+                            );
+                        if self.use_keyfile {
+                            keyfile_row(ui, "Keyfile", &mut self.keyfile);
+                            keyfile_warning(ui);
+                            ui.add_space(2.0);
+                        }
+                        checkbox(ui, &mut self.recovery, "Add recovery data").on_hover_text(
+                            "About 6% larger. Lets Radlock repair small damage, like a few \
+                             bad sectors on a USB stick or disc, and keeps a backup copy of \
+                             the file's header.",
+                        );
+                    });
+                }
+                // Shown even when collapsed: it blocks encrypting.
+                if self.use_keyfile && self.validation_error() == Some(KEYFILE_INSIDE_TARGET) {
+                    error_note(ui, KEYFILE_INSIDE_TARGET);
+                }
             }
         });
 
@@ -1056,8 +1229,12 @@ impl App {
                 banner_title(ui, Tone::Warn, "The original will be permanently deleted");
                 body_text(
                     ui,
-                    "It skips the Recycle Bin. Make sure you remember the password.",
+                    "It's overwritten, then deleted, skipping the Recycle Bin. Make sure \
+                     you remember the password.",
                 );
+                if let Some(note) = self.storage_note {
+                    ui.label(RichText::new(note).small().color(palette::TEXT_FAINT));
+                }
             });
         }
 
@@ -1073,16 +1250,48 @@ impl App {
             });
         }
 
-        if self.action == Action::Decrypt && !working {
-            ui.add_space(2.0);
-            if link_button(ui, "Change this file's password\u{2026}").clicked() {
-                self.mode = Mode::ChangePassword;
-                self.focus_requested = false;
-                self.stage = Stage::Form(FormStatus::Idle);
+        if let TestState::Done(result) = &self.test {
+            ui.add_space(4.0);
+            match result {
+                Ok(v) if v.was_repaired() => banner(ui, Tone::Warn, 0.0, |ui| {
+                    banner_title(ui, Tone::Warn, "This file opens, but it's damaged");
+                    for note in verify_notes(v) {
+                        body_text(ui, note);
+                    }
+                }),
+                Ok(_) => banner(ui, Tone::Success, 0.0, |ui| {
+                    banner_title(ui, Tone::Success, "\u{2714} This file opens and is intact");
+                    body_text(ui, "The password is right and every part of the file checks out.");
+                }),
+                Err(msg) => banner(ui, Tone::Danger, 0.0, |ui| {
+                    banner_title(ui, Tone::Danger, "Test failed");
+                    body_text(ui, msg.as_str());
+                }),
             }
         }
 
         let problem = self.validation_error();
+        if self.action == Action::Decrypt && !working {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if link_button(ui, "Change this file's password\u{2026}").clicked() {
+                    self.mode = Mode::ChangePassword;
+                    self.focus_requested = false;
+                    self.stage = Stage::Form(FormStatus::Idle);
+                    self.test = TestState::Idle;
+                }
+                ui.label(RichText::new("\u{00b7}").small().color(palette::TEXT_FAINT));
+                let test = ui
+                    .add_enabled_ui(problem.is_none(), |ui| link_button(ui, "Test file"))
+                    .inner
+                    .on_hover_text("Check that the password works and the file is intact, without decrypting it to disk.")
+                    .on_disabled_hover_text(problem.unwrap_or_default());
+                if test.clicked() {
+                    self.start_test_job(ctx);
+                }
+            });
+        }
+
         footer(ui, |ui| {
             let go = primary_button(ui, !working && problem.is_none(), verb)
                 .on_disabled_hover_text(problem.unwrap_or_default());
@@ -1094,6 +1303,7 @@ impl App {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spinner();
                     let msg = match self.action {
+                        _ if self.testing() => "Testing\u{2026}",
                         Action::Encrypt => "Encrypting\u{2026}",
                         Action::Decrypt => "Decrypting\u{2026}",
                     };
@@ -1103,6 +1313,7 @@ impl App {
         });
 
         if submit && !working && problem.is_none() {
+            self.test = TestState::Idle;
             self.start_form_job(ctx);
         }
     }
@@ -1135,12 +1346,22 @@ impl App {
             }
 
             ui.add_space(8.0);
-            field_label(ui, "New password");
+            if new_password_label(ui, "New password", None) {
+                if let Some(p) = suggested_passphrase() {
+                    self.new_password = p.clone();
+                    self.new_confirm = p;
+                    self.show_password = true;
+                    self.suggested = true;
+                }
+            }
             let new = ui.add(password_field(
                 &mut self.new_password,
                 !self.show_password,
                 "Choose a new password",
             ));
+            if new.changed() {
+                self.suggested = false;
+            }
             if !self.new_password.is_empty() {
                 strength_meter(ui, &self.new_password);
             }
@@ -1162,6 +1383,9 @@ impl App {
                     ("Passwords don't match", palette::DANGER)
                 };
                 ui.label(RichText::new(text).small().color(color));
+            }
+            if self.suggested {
+                suggested_note(ui);
             }
 
             ui.add_space(6.0);
@@ -1239,6 +1463,7 @@ impl App {
             Mode::Main if self.action == Action::Encrypt => {
                 self.use_keyfile = true;
                 self.keyfile = Some(path);
+                self.more_open = true;
             }
             Mode::Main if self.keyfile_required => self.keyfile = Some(path),
             Mode::Main => {}
@@ -1753,6 +1978,19 @@ impl eframe::App for Setup {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_passphrases_rate_strong() {
+        for _ in 0..50 {
+            let p = suggested_passphrase().unwrap();
+            assert_eq!(password_strength(&p).1, "Strong", "{}", p.as_str());
         }
     }
 }

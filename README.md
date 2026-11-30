@@ -77,7 +77,8 @@ Argon2id).
 - **Instant password changes.** Changing a password (or adding or removing a keyfile)
   rewrites only the file's small header, so it takes a moment even for a 20 GB file.
 - **Optional "delete original".** The original is removed only after the encrypted
-  copy has been written *and* verified to decrypt correctly.
+  copy has been written *and* verified to decrypt correctly, and it's overwritten
+  before it's deleted.
 - **Tamper detection.** If an encrypted file is modified, truncated, or corrupted in any
   way, decryption fails instead of handing you damaged data (unless it has recovery data
   and the damage is small enough to repair).
@@ -87,6 +88,9 @@ Argon2id).
   put in place once everything succeeds.
 - **Fast and memory-friendly.** Files are streamed in chunks, so a 50 GB file uses
   the same small amount of memory as a 5 KB one.
+- **Smaller files, automatically.** Documents and text are compressed before they're
+  encrypted, often to a fraction of their size. Photos, video and zip files, which
+  don't shrink, are left as they are. There's nothing to set.
 - **Command-line tool included** for scripting and power users.
 
 ## Installation
@@ -167,12 +171,15 @@ be fully undone with [`uninstall-menu`](#uninstalling).
 
 1. Right-click the file or folder → **Encrypt with Radlock**.
 2. Enter a password twice. Click **Show** if you want to see what you're typing. The
-   strength bar is a rough guide: longer is better.
-3. Optionally:
+   strength bar is a rough guide: longer is better. Or click **Suggest** for a random
+   six-word passphrase (about 77 bits, e.g. `impart-stuffy-exit-petty-amaze-expiring`),
+   and save it in your password manager before encrypting.
+3. Optionally tick **Delete the original after encrypting**. Under **More options**:
    - tick **Also require a keyfile** and choose a file (see [Keyfiles](#keyfiles));
    - tick **Add recovery data** for files you're archiving on less reliable storage
-     (see [Recovery data](#recovery-data));
-   - tick **Delete the original after encrypting**.
+     (see [Recovery data](#recovery-data)).
+
+   When More options is closed, it lists whichever of these are switched on.
 4. Click **Encrypt**.
 
 You'll get `report.pdf.radlock` next to `report.pdf`, or `Photos.radlock` next to the
@@ -196,6 +203,9 @@ If the file was encrypted with a keyfile, the window asks for that too.
   never replaces an existing folder.
 - If the file has recovery data and was damaged, Radlock repairs what it can and tells
   you. Consider encrypting it again onto healthy storage.
+- To check a file without decrypting it, enter the password and click **Test file**. It
+  confirms the password is right and every part of the file is intact, and writes
+  nothing.
 
 <p align="center">
   <img src="assets/screenshot-decrypt.png" width="462" alt="The Radlock Decrypt window">
@@ -218,6 +228,9 @@ on those.
 Afterwards the window lists each item with its result. One failure (a wrong password,
 a file in use) doesn't stop the others.
 
+When decrypting several files, **Test all** checks every one instead of decrypting them,
+which is a quick way to make sure a backup drive is still readable.
+
 > This applies to Radlock's entry on the Windows 11 main menu. In the classic "Show
 > more options" menu, Windows opens one window per item.
 
@@ -235,7 +248,7 @@ Edit, add, or delete files as you like. When you're done, click **Close and Encr
   flashes an error listing those files. Close them and click again.
 - Otherwise your changes are encrypted back into `Photos.radlock` with the same password
   (and keyfile),
-  the new file is verified, and the decrypted folder is deleted.
+  the new file is verified, and the decrypted folder is overwritten and deleted.
 
 If you close the window while the folder is unlocked, Radlock asks whether to
 **Close and Encrypt**, **Leave decrypted**, or go **Back**. It won't silently leave your
@@ -294,11 +307,13 @@ The technical details are under [Recovery data layout](#recovery-data-layout).
 | Option | What it does |
 |--------|--------------|
 | Show / Hide | Reveals or hides what you've typed |
-| Overwrite output if it already exists | Replace an existing `.radlock` file or decrypted file. Existing *folders* are never replaced. |
-| Delete the original after encrypting | Remove the original after the encrypted copy is verified. Permanent: it skips the Recycle Bin. |
+| Replace it | Shown only when the output already exists: replace that file. Existing *folders* are never replaced; a decrypted folder gets a free name like `Photos (2)` instead. |
+| More options | (Encrypt window) Holds the keyfile and recovery data options. When closed, it lists the ones that are on. |
+| Delete the original after encrypting | Remove the original after the encrypted copy is verified. It's overwritten first, then deleted, skipping the Recycle Bin. |
 | Also require a keyfile | Decrypting will need this exact file as well as the password. See [Keyfiles](#keyfiles). |
 | Add recovery data | About 6% larger; small damage can be repaired when decrypting. See [Recovery data](#recovery-data). |
 | Change this file's password… | (Decrypt window) Change the password or keyfile without re-encrypting. |
+| Test file | (Decrypt window) Check the password and that the file is intact, without writing anything. |
 
 Keyboard: **Enter** moves to the next field or submits; **Esc** cancels.
 
@@ -312,6 +327,8 @@ shell history).
 radlock encrypt <file-or-folder> [-o <output>] [--force] [--delete-original] [--keyfile <file>] [--recovery]
 radlock decrypt <file.radlock>       [-o <output>] [--force] [--keyfile <file>]
 radlock change-password <file.radlock> [--keyfile <current>] [--new-keyfile <file> | --remove-keyfile]
+radlock verify <file.radlock>        [--keyfile <file>]
+radlock passphrase [--words N]       # print a random passphrase (default 6 words)
 radlock install-menu             # Windows: add Explorer integration
 radlock uninstall-menu           # Windows: remove it
 ```
@@ -334,15 +351,22 @@ radlock decrypt taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
 
 # Change the password (the keyfile, if any, is kept unless you say otherwise)
 radlock change-password taxes-2025.pdf.radlock --keyfile E:\keys\photo.jpg
+
+# Check a file opens and is intact, without writing anything
+radlock verify Journal.radlock
+
+# Get a random passphrase to use as the password
+radlock passphrase
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `-o`, `--output` | Where to write. Default: add `.radlock` when encrypting, remove it when decrypting. |
 | `-f`, `--force` | Overwrite an existing output file. |
-| `--delete-original` | Delete the original after the encrypted copy is written and verified. |
+| `--delete-original` | Overwrite and delete the original after the encrypted copy is written and verified. |
 | `--keyfile` | Also require this file (encrypt), or supply it (decrypt / change-password). |
 | `--recovery` | Add recovery data when encrypting (about 6% larger). |
+| `--no-compress` | Don't compress when encrypting (by default Radlock compresses when it helps). |
 | `--new-keyfile`, `--remove-keyfile` | `change-password` only: switch to a different keyfile, or stop using one. |
 
 Run `radlock --help` or `radlock <command> --help` for details.
@@ -371,12 +395,20 @@ Run `radlock --help` or `radlock <command> --help` for details.
 
 - **A weak password.** No encryption can save a guessable password. Use something long
   and unique; Radlock warns you below 12 characters.
+- **Hiding how compressible the contents are.** A compressed file's encrypted size
+  depends on its contents (that's what compression does). For files at rest that's
+  harmless; if it matters to you, use `--no-compress`.
 - **Malware or someone with access to your unlocked computer.** While a folder is
   decrypted, its files are ordinary files on disk.
-- **Leftover copies.** Deleting the original is a normal delete, not a secure wipe.
-  On SSDs in particular, deleted data may be recoverable with forensic tools. For the
-  strongest protection, create sensitive files inside an encrypted folder session from
-  the start, or use full-disk encryption (BitLocker) as well.
+- **Every leftover copy.** When Radlock deletes an original (or an unlocked folder), it
+  overwrites each file with random data first. On hard drives and most USB sticks that
+  erases it. But SSDs move data around internally, cloud folders (OneDrive, Dropbox)
+  keep earlier versions, and backups and shadow copies have their own copies, so old
+  data can survive there; the window tells you when you're on an SSD or in a cloud
+  folder. Files with other hard links are deleted without being overwritten, so the
+  other names keep their data. For the strongest protection, create sensitive files
+  inside an encrypted folder session from the start, or use full-disk encryption
+  (BitLocker) as well.
 - **Forgetting your password.** There is no backdoor and no recovery.
 
 ### Under the hood
@@ -390,6 +422,7 @@ Run `radlock --help` or `radlock <command> --help` for details.
 | Keyfile | Hashed with BLAKE3 and fed to Argon2id as its secret input, so the password and keyfile are both required and neither can be attacked alone |
 | Header | Every byte is authenticated: the fixed part by every chunk, each key slot by its own wrapping. Parameters are range-checked before use, so a malicious file can't make the app allocate huge amounts of memory. |
 | Randomness | Operating system CSPRNG |
+| Compression | zstd level 3, before encrypting, when a sample of the first 1 MiB shrinks by at least 5%. Recorded in an authenticated header flag. The decoder accepts windows up to 8 MiB, so a crafted file can't make it allocate more. |
 | Folders | Packed into a tar archive, then encrypted as one stream. Unpacking is strict, because a `.radlock` may come from someone else: only plain files and folders are extracted. Links, devices, `..` or absolute paths, and (on Windows) alternate data streams, reserved names like `CON` or `nul.txt`, and other names Windows treats specially are refused, and nothing is extracted. Folders containing symbolic links or junctions aren't encrypted. |
 | Secrets in memory | Password and key are wiped from memory when no longer needed (best effort) |
 
@@ -413,7 +446,7 @@ the same file (a recovery key, say) without changing the format.
 | 4 | 1 | Format version | `2` |
 | 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32; `2` = the same plus [recovery data](#recovery-data-layout) |
 | 6 | 1 | Payload kind | `0` = single file, `1` = tar archive of a folder |
-| 7 | 1 | Reserved | must be `0` |
+| 7 | 1 | Feature flags | bit 0 = payload is zstd-compressed; any other set bit means a feature from a later version |
 | 8 | 4 | Chunk size (plaintext bytes) | u32 |
 | 12 | 19 | Nonce prefix | random; STREAM appends a 4-byte counter and a 1-byte "last" flag |
 | 31 | 1 | Key slot count | 1–8 |
@@ -425,7 +458,7 @@ Bytes 0–30 are the **fixed part**. A file with one slot has a 136-byte header.
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
-| 0 | 1 | Slot type | `1` = password, `2` = password + keyfile |
+| 0 | 1 | Slot type | `1` = password, `2` = password + keyfile; see below for other values |
 | 1 | 3 | Reserved | must be `0` |
 | 4 | 4 | Argon2 memory cost (KiB) | u32 |
 | 8 | 4 | Argon2 iterations | u32 |
@@ -433,6 +466,10 @@ Bytes 0–30 are the **fixed part**. A file with one slot has a 136-byte header.
 | 16 | 16 | Salt | random |
 | 32 | 24 | Wrap nonce | random |
 | 56 | 48 | Wrapped data key | 32-byte key + 16-byte Poly1305 tag |
+
+The layout above is for slot types 1 and 2. Other slot types are reserved for later
+versions: Radlock skips them when unlocking and keeps them unchanged when changing a
+password, so a file still opens with any password slot it has. Type `0` is invalid.
 
 **Unlocking a slot.**
 
@@ -454,6 +491,10 @@ authentication.
 tag), except the final chunk, which holds `0..=chunk_size` plaintext bytes + 16. The
 final chunk is always present, even for an empty input, and is sealed with the STREAM
 "last" flag. Nonces are derived, never stored.
+
+**Compression.** If flag bit 0 is set, the plaintext (the file's contents, or the tar
+archive of a folder) is a zstd stream, decompressed after decryption. The flag is in
+the fixed part, so removing or adding it breaks authentication.
 
 **Changing a password** rewrites only the matching slot, which is the same size, so
 the header is overwritten in place. The old header is first saved to
@@ -528,6 +569,8 @@ associated data.
 
 **Versioning.** Any incompatible change bumps the format version byte, and a new cipher
 gets a new algorithm ID. Decryptors reject unknown versions and IDs with a clear error.
+New optional features use a feature flag (refused by older versions with "update
+Radlock") or a new key slot type (skipped by older versions).
 
 > **Honest disclaimer:** Radlock is built on well-established, audited Rust
 > cryptography libraries ([RustCrypto](https://github.com/RustCrypto)), but
@@ -583,9 +626,13 @@ another copy of the file, use that.
 The file was saved with recovery data by Radlock 0.4 or newer, and you're using an
 older version. [Update Radlock](https://github.com/chriscasella/radlock/releases/latest).
 
+**"Invalid header: reserved byte is not zero" or "update Radlock to open it"**
+The file uses a feature from a newer version of Radlock, such as compression (added in
+0.5). [Update Radlock](https://github.com/chriscasella/radlock/releases/latest).
+
 **"Output already exists"**
 There's already a file where Radlock wants to write, often the original sitting next
-to the `.radlock`. Tick **Overwrite output if it already exists**, move the existing
+to the `.radlock`. Tick **Replace it** (shown under the password), move the existing
 file, or pick a different output with `-o`. In the window, an existing *folder* is
 never replaced: Radlock picks a free name like `Photos (2)` instead. On the command
 line, choose another location with `-o`.
@@ -593,6 +640,12 @@ line, choose another location with `-o`.
 **"Close these files first" / "The folder is still in use"**
 Another program has a file in that folder open, or a terminal's current directory is
 inside it. Close it and try again. Nothing was changed.
+
+**How do I check that a backup is still good?**
+Select the `.radlock` files, choose **Decrypt with Radlock**, enter the password and
+click **Test all** (or **Test file** for a single file). On the command line, use
+`radlock verify`. Nothing is written. For files with recovery data, it also tells you
+about damage that decrypting would repair.
 
 **Can I open `.radlock` files on another computer?**
 Yes. Install Radlock there (or just run the downloaded `radlock.exe`) and decrypt.
@@ -654,14 +707,17 @@ src/
 ├── stream.rs     chunked streaming encryption (STREAM)
 ├── recovery.rs   recovery data: Reed-Solomon parity, repairing reader
 ├── archive.rs    folder packing and hardened unpacking (tar)
-├── ops.rs        encrypt / decrypt / change password / relock / delete-original
+├── ops.rs        encrypt / decrypt / verify / change password / relock / delete-original
+├── passphrase.rs random passphrases (EFF large wordlist)
+├── compress.rs   automatic zstd compression: sampling, encoder and decoder limits
+├── wipe.rs       overwrite-then-delete for originals; SSD and cloud folder checks
 ├── shell.rs      Windows Explorer integration
 ├── shell/package.rs  Windows 11 menu: builds, signs and registers the sparse package
 ├── error.rs      error types
 ├── bin/gui.rs    password window (egui)
 └── bin/gui/batch.rs  window for several items at once
 shell-ext/        radlock_shell.dll: Windows 11 menu commands and the .radlock icon handler
-assets/           icons and the script that generates them
+assets/           icons, the script that generates them, and the passphrase wordlist
 tests/            integration tests (tests/fixtures: version 1 sample files)
 ```
 
@@ -690,3 +746,7 @@ request, and describe security-relevant changes carefully.
 ## License
 
 [MIT](LICENSE) © 2026 Chris Casella
+
+The passphrase wordlist is the [EFF large wordlist](https://www.eff.org/dice) by the
+Electronic Frontier Foundation, used under
+[CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).

@@ -21,8 +21,9 @@ pub enum Command {
         /// Overwrite the output if it already exists
         #[arg(short, long)]
         force: bool,
-        /// Delete the original after the encrypted copy is written and verified
-        /// (normal delete, not a secure wipe; skips the Recycle Bin)
+        /// Delete the original after the encrypted copy is written and verified. It's
+        /// overwritten first (best effort on SSDs and cloud folders); skips the
+        /// Recycle Bin
         #[arg(long)]
         delete_original: bool,
         /// Also require this file to decrypt (any file; it must stay byte-for-byte
@@ -33,6 +34,10 @@ pub enum Command {
         /// can be repaired when decrypting
         #[arg(long)]
         recovery: bool,
+        /// Don't compress. By default Radlock compresses when it helps (documents,
+        /// text) and skips it when it doesn't (photos, video, archives).
+        #[arg(long)]
+        no_compress: bool,
     },
     /// Decrypt a .radlock file back to the original file or folder
     Decrypt {
@@ -44,6 +49,15 @@ pub enum Command {
         /// Overwrite an existing output file (never replaces an existing folder)
         #[arg(short, long)]
         force: bool,
+        /// Keyfile the file was encrypted with
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+    },
+    /// Check that a .radlock file opens and is intact, without writing anything.
+    /// Exits with an error if the password is wrong or the file is damaged.
+    Verify {
+        /// Encrypted .radlock file
+        input: PathBuf,
         /// Keyfile the file was encrypted with
         #[arg(long, value_name = "FILE")]
         keyfile: Option<PathBuf>,
@@ -62,6 +76,15 @@ pub enum Command {
         /// Stop requiring a keyfile
         #[arg(long)]
         remove_keyfile: bool,
+    },
+    /// Print a random passphrase (words from the EFF large wordlist) to use as a
+    /// password. Save it in your password manager.
+    Passphrase {
+        /// Number of words (each adds about 12.9 bits; 6 is about 77 bits)
+        #[arg(long, default_value_t = radlock::passphrase::DEFAULT_WORDS as u8,
+              value_parser = clap::value_parser!(u8).range(
+                  radlock::passphrase::MIN_WORDS as i64..=radlock::passphrase::MAX_WORDS as i64))]
+        words: u8,
     },
     /// Add "Encrypt/Decrypt with Radlock" to the Explorer right-click menu
     #[cfg(windows)]

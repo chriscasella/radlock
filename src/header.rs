@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! fixed part (31 bytes, authenticated by every body chunk)
-//!   0  magic "RDLK" | 4 version=2 | 5 algorithm | 6 payload kind | 7 reserved=0
+//!   0  magic "RDLK" | 4 version=2 | 5 algorithm | 6 payload kind | 7 feature flags
 //!   8  chunk size u32 | 12 stream nonce prefix [19]
 //! 31 slot count u8 (1..=8)
 //! 32 slots, SLOT_LEN bytes each
@@ -30,6 +30,11 @@ pub const ALG_XCHACHA20POLY1305_STREAM_BE32_RS: u8 = 2;
 /// Marks the end of a file with recovery data: `[header copy][u32 header length][this]`.
 pub const COPY_MAGIC: &[u8; 8] = b"RDLKCOPY";
 pub const COPY_FOOTER_LEN: usize = 4 + COPY_MAGIC.len();
+
+/// v2 header byte 7, bit 0: the payload was compressed with zstd before encrypting.
+pub const FLAG_ZSTD: u8 = 1;
+/// Every flag this version understands; any other set bit needs a newer version.
+pub const KNOWN_FLAGS: u8 = FLAG_ZSTD;
 
 pub const SALT_LEN: usize = 16;
 /// XChaCha20 nonce (24) minus STREAM-BE32 overhead (4-byte counter + 1-byte last flag).
@@ -150,16 +155,27 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
 // Version 2
 // ---------------------------------------------------------------------------
 
-/// What a key slot needs to unlock it.
+/// What a password slot needs to unlock it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotKind {
     Password = 1,
     PasswordAndKeyfile = 2,
 }
 
-/// One way to unlock the file: the data key, wrapped by a key derived from credentials.
+/// One way to unlock the file.
+///
+/// Slot types this version doesn't know (added by a later version) are kept as raw
+/// bytes: they're never tried when unlocking, but they survive a password change, and
+/// the file still opens with any slot this version does know.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Slot {
+pub enum Slot {
+    Password(PasswordSlot),
+    Unknown(Box<[u8; SLOT_LEN]>),
+}
+
+/// The data key, wrapped by a key derived from a password (and optional keyfile).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordSlot {
     pub kind: SlotKind,
     pub kdf: KdfParams,
     pub salt: [u8; SALT_LEN],
@@ -167,7 +183,7 @@ pub struct Slot {
     pub wrapped_key: [u8; WRAPPED_KEY_LEN],
 }
 
-impl Slot {
+impl PasswordSlot {
     pub fn to_bytes(&self) -> [u8; SLOT_LEN] {
         let mut b = [0u8; SLOT_LEN];
         b[0] = self.kind as u8;
@@ -179,12 +195,7 @@ impl Slot {
         b
     }
 
-    pub fn from_bytes(b: &[u8; SLOT_LEN]) -> Result<Self> {
-        let kind = match b[0] {
-            1 => SlotKind::Password,
-            2 => SlotKind::PasswordAndKeyfile,
-            _ => return Err(Error::InvalidHeader("unknown key slot type")),
-        };
+    fn from_bytes(kind: SlotKind, b: &[u8; SLOT_LEN]) -> Result<Self> {
         if b[1..4] != [0, 0, 0] {
             return Err(Error::InvalidHeader("reserved slot bytes are not zero"));
         }
@@ -205,12 +216,41 @@ impl Slot {
     }
 }
 
+impl Slot {
+    pub fn to_bytes(&self) -> [u8; SLOT_LEN] {
+        match self {
+            Slot::Password(s) => s.to_bytes(),
+            Slot::Unknown(raw) => **raw,
+        }
+    }
+
+    /// Parses a slot. Each known type validates its own fields; type 0 is never valid,
+    /// and any other unknown type is kept as-is.
+    pub fn from_bytes(b: &[u8; SLOT_LEN]) -> Result<Self> {
+        match b[0] {
+            0 => Err(Error::InvalidHeader("key slot type is zero")),
+            1 => PasswordSlot::from_bytes(SlotKind::Password, b).map(Slot::Password),
+            2 => PasswordSlot::from_bytes(SlotKind::PasswordAndKeyfile, b).map(Slot::Password),
+            _ => Ok(Slot::Unknown(Box::new(*b))),
+        }
+    }
+
+    pub fn as_password(&self) -> Option<&PasswordSlot> {
+        match self {
+            Slot::Password(s) => Some(s),
+            Slot::Unknown(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub kind: PayloadKind,
     pub chunk_size: u32,
     /// Algorithm 2: the body carries recovery data and the header is repeated at the end.
     pub recovery: bool,
+    /// The payload is zstd-compressed (flag in byte 7, so every chunk authenticates it).
+    pub compressed: bool,
     pub nonce_prefix: [u8; NONCE_PREFIX_LEN],
     pub slots: Vec<Slot>,
 }
@@ -223,6 +263,7 @@ impl Header {
             kind,
             chunk_size,
             recovery: false,
+            compressed: false,
             nonce_prefix: random()?,
             slots: Vec::new(),
         })
@@ -234,6 +275,14 @@ impl Header {
         validate_recovery_chunk(self.chunk_size)?;
         self.recovery = true;
         Ok(self)
+    }
+
+    fn flags(&self) -> u8 {
+        if self.compressed {
+            FLAG_ZSTD
+        } else {
+            0
+        }
     }
 
     fn algorithm(&self) -> u8 {
@@ -252,7 +301,7 @@ impl Header {
         b[4] = VERSION;
         b[5] = self.algorithm();
         b[6] = self.kind as u8;
-        b[7] = 0;
+        b[7] = self.flags();
         b[8..12].copy_from_slice(&self.chunk_size.to_le_bytes());
         b[12..31].copy_from_slice(&self.nonce_prefix);
         b
@@ -288,8 +337,10 @@ impl Header {
             other => return Err(Error::UnsupportedAlgorithm(other)),
         };
         let kind = PayloadKind::from_byte(fixed[6])?;
-        if fixed[7] != 0 {
-            return Err(Error::InvalidHeader("reserved byte is not zero"));
+        let flags = fixed[7];
+        if flags & !KNOWN_FLAGS != 0 {
+            // A feature from a later version.
+            return Err(Error::NeedsNewerVersion);
         }
         let chunk_size = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
         validate_chunk(chunk_size)?;
@@ -311,16 +362,25 @@ impl Header {
             kind,
             chunk_size,
             recovery,
+            compressed: flags & FLAG_ZSTD != 0,
             nonce_prefix: fixed[12..31].try_into().unwrap(),
             slots,
         })
     }
 
-    /// True if every slot needs a keyfile (so one must be supplied).
-    pub fn needs_keyfile(&self) -> bool {
+    /// The slots this version can try, with their indexes.
+    pub fn password_slots(&self) -> impl Iterator<Item = (usize, &PasswordSlot)> {
         self.slots
             .iter()
-            .all(|s| s.kind == SlotKind::PasswordAndKeyfile)
+            .enumerate()
+            .filter_map(|(i, s)| s.as_password().map(|p| (i, p)))
+    }
+
+    /// True if there are password slots and every one needs a keyfile (so one must be
+    /// supplied).
+    pub fn needs_keyfile(&self) -> bool {
+        let mut slots = self.password_slots().peekable();
+        slots.peek().is_some() && slots.all(|(_, s)| s.kind == SlotKind::PasswordAndKeyfile)
     }
 }
 
@@ -393,6 +453,10 @@ impl AnyHeader {
             AnyHeader::V2(h) => h.needs_keyfile(),
         }
     }
+
+    pub fn compressed(&self) -> bool {
+        matches!(self, AnyHeader::V2(h) if h.compressed)
+    }
 }
 
 fn read_exact<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<()> {
@@ -424,13 +488,19 @@ mod tests {
     use super::*;
 
     fn slot(kind: SlotKind) -> Slot {
-        Slot {
+        Slot::Password(PasswordSlot {
             kind,
             kdf: KdfParams::default(),
             salt: [7; SALT_LEN],
             wrap_nonce: [9; WRAP_NONCE_LEN],
             wrapped_key: [3; WRAPPED_KEY_LEN],
-        }
+        })
+    }
+
+    fn unknown_slot(kind: u8) -> Slot {
+        let mut raw = [0xA5; SLOT_LEN];
+        raw[0] = kind;
+        Slot::Unknown(Box::new(raw))
     }
 
     fn header(slots: usize) -> Header {
@@ -488,7 +558,7 @@ mod tests {
             Err(Error::InvalidHeader(_))
         ));
         let mut b = bytes;
-        b[FIXED_LEN + 1] = 9; // unknown slot type
+        b[FIXED_LEN + 1] = 0; // slot type zero is never valid
         assert!(matches!(
             read_header(&mut b.as_slice()),
             Err(Error::InvalidHeader(_))
@@ -496,13 +566,59 @@ mod tests {
     }
 
     #[test]
-    fn needs_keyfile_only_when_every_slot_does() {
+    fn unknown_slot_types_are_kept_verbatim() {
+        let mut h = header(1);
+        h.slots.insert(0, unknown_slot(9));
+        h.slots.push(unknown_slot(200));
+        let bytes = h.to_bytes();
+        match read_header(&mut bytes.as_slice()).unwrap() {
+            AnyHeader::V2(parsed) => {
+                assert_eq!(parsed, h);
+                assert_eq!(parsed.to_bytes(), bytes);
+                let usable: Vec<usize> = parsed.password_slots().map(|(i, _)| i).collect();
+                assert_eq!(usable, [1]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_feature_flags_need_a_newer_version() {
+        for flag in (0..8).map(|bit| 1u8 << bit).filter(|f| f & KNOWN_FLAGS == 0) {
+            let mut b = header(1).to_bytes();
+            b[7] = flag;
+            assert!(matches!(
+                read_header(&mut b.as_slice()),
+                Err(Error::NeedsNewerVersion)
+            ));
+        }
+    }
+
+    #[test]
+    fn compression_flag_roundtrips_and_is_in_the_fixed_part() {
+        let mut h = header(1);
+        let plain = h.fixed_bytes();
+        h.compressed = true;
+        assert_eq!(h.fixed_bytes()[7], FLAG_ZSTD);
+        assert_ne!(h.fixed_bytes(), plain, "the body authenticates the flag");
+        match read_header(&mut h.to_bytes().as_slice()).unwrap() {
+            AnyHeader::V2(parsed) => assert!(parsed.compressed),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn needs_keyfile_only_when_every_password_slot_does() {
         let mut h = header(1);
         assert!(!h.needs_keyfile());
-        h.slots[0].kind = SlotKind::PasswordAndKeyfile;
+        h.slots[0] = slot(SlotKind::PasswordAndKeyfile);
         assert!(h.needs_keyfile());
+        h.slots.push(unknown_slot(9));
+        assert!(h.needs_keyfile(), "unknown slots don't count");
         h.slots.push(slot(SlotKind::Password));
         assert!(!h.needs_keyfile());
+        h.slots = vec![unknown_slot(9)];
+        assert!(!h.needs_keyfile(), "no password slots: nothing to ask for");
     }
 
     #[test]

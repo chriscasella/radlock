@@ -1,6 +1,7 @@
 //! High-level encrypt/decrypt of paths, with atomic output.
 
 use crate::archive;
+use crate::compress::{self, Compression, SampleSink};
 use crate::error::{Error, Result};
 use crate::header::{
     read_header, AnyHeader, Header, KdfParams, PayloadKind, COPY_FOOTER_LEN, COPY_MAGIC,
@@ -8,6 +9,7 @@ use crate::header::{
 use crate::keys::{self, Credentials, Key};
 use crate::recovery::{read_exact_at, ParityWriter, RecoveringReader};
 use crate::stream::{DecryptReader, EncryptWriter};
+use crate::wipe;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -26,6 +28,8 @@ pub struct EncryptOptions {
     /// Add recovery data (about 6% larger; repairs small damage) and a copy of the
     /// header at the end. See `recovery`.
     pub recovery: bool,
+    /// Compress before encrypting. `Auto` (the default) decides from a sample.
+    pub compression: Compression,
 }
 
 impl Default for EncryptOptions {
@@ -35,6 +39,7 @@ impl Default for EncryptOptions {
             chunk_size: DEFAULT_CHUNK_SIZE,
             force: false,
             recovery: false,
+            compression: Compression::Auto,
         }
     }
 }
@@ -155,8 +160,9 @@ pub fn encrypt_items(
     encrypt_source(Source::Items(items), output.to_path_buf(), creds, opts)
 }
 
-/// Like [`encrypt_items`], then deletes the originals once the result is verified.
-/// Refuses up front if anything is open elsewhere. Normal deletes (no Recycle Bin).
+/// Like [`encrypt_items`], then deletes the originals once the result is verified,
+/// overwriting them first (see [`wipe`]). Refuses up front if anything is open
+/// elsewhere. Skips the Recycle Bin.
 pub fn encrypt_items_and_delete(
     items: &[PathBuf],
     output: &Path,
@@ -199,9 +205,9 @@ pub fn encrypt_items_and_delete(
         .iter()
         .filter(|item| {
             let r = if item.is_dir() {
-                remove_tree(item)
+                wipe::wipe_tree(item)
             } else {
-                remove_file_forced(item)
+                wipe::wipe_file(item)
             };
             r.is_err()
         })
@@ -226,12 +232,19 @@ fn encrypt_source(
 ) -> Result<PathBuf> {
     let kind = source.kind();
     let out_dir = parent_dir(&output);
+    let compressed = match opts.compression {
+        Compression::Auto => compress::worth_compressing(&sample(&source)?)?,
+        Compression::Never => false,
+        Compression::Always => true,
+    };
 
     // Envelope encryption: a random data key encrypts the body; the slot wraps it.
     let mut header = Header::new(kind, opts.chunk_size)?;
     if opts.recovery {
         header = header.with_recovery()?;
     }
+    // Set before the fixed part is taken: every chunk authenticates the flag.
+    header.compressed = compressed;
     let fixed = header.fixed_bytes();
     let data_key = keys::new_data_key()?;
     header
@@ -250,7 +263,7 @@ fn encrypt_source(
         let parity = ParityWriter::new(sink, chunk)?;
         let writer = EncryptWriter::new(parity, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        let mut sink = write_payload(writer, &source)?.finish()?;
+        let mut sink = write_payload(writer, &source, compressed)?.finish()?;
         // Copy of the header at the end, then its length and a marker, so a damaged
         // header can be recovered.
         sink.write_all(&header_bytes)?;
@@ -260,7 +273,7 @@ fn encrypt_source(
     } else {
         let writer = EncryptWriter::new(sink, &data_key, nonce, &fixed, chunk);
         drop(data_key);
-        write_payload(writer, &source)?.flush()?;
+        write_payload(writer, &source, compressed)?.flush()?;
     }
     tmp.as_file().sync_all()?;
 
@@ -276,15 +289,52 @@ fn encrypt_source(
     Ok(output)
 }
 
-/// Encrypts the file's contents, or the archive of the folder or items, into `writer`.
-fn write_payload<W: Write>(mut writer: EncryptWriter<W>, source: &Source<'_>) -> Result<W> {
+/// Writes the file's contents, or the archive of the folder or items, to `out`.
+fn copy_source<W: Write>(out: &mut W, source: &Source<'_>) -> Result<()> {
     match source {
         Source::File(input) => {
             let mut src = BufReader::new(File::open(input)?);
-            io::copy(&mut src, &mut writer)?;
+            io::copy(&mut src, out)?;
         }
-        Source::Folder(input) => archive::pack_folder(&mut writer, input)?,
-        Source::Items(items) => archive::pack_items(&mut writer, items)?,
+        Source::Folder(input) => archive::pack_folder(out, input)?,
+        Source::Items(items) => archive::pack_items(out, items)?,
+    }
+    Ok(())
+}
+
+/// The first [`compress::SAMPLE_LEN`] bytes of what [`copy_source`] would write.
+fn sample(source: &Source<'_>) -> Result<Vec<u8>> {
+    let mut sink = SampleSink::default();
+    match source {
+        Source::File(input) => {
+            File::open(input)?
+                .take(compress::SAMPLE_LEN as u64)
+                .read_to_end(&mut sink.buf)?;
+        }
+        _ => {
+            // Archiving stops with an error once the sample is full; that's expected.
+            if let Err(e) = copy_source(&mut sink, source) {
+                if !sink.is_full() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(sink.buf)
+}
+
+/// Encrypts the payload into `writer`, compressing it first if `compressed`.
+fn write_payload<W: Write>(
+    mut writer: EncryptWriter<W>,
+    source: &Source<'_>,
+    compressed: bool,
+) -> Result<W> {
+    if compressed {
+        let mut z = compress::encoder(writer)?;
+        copy_source(&mut z, source)?;
+        writer = z.finish()?;
+    } else {
+        copy_source(&mut writer, source)?;
     }
     Ok(writer.finish()?)
 }
@@ -411,9 +461,65 @@ impl Body {
     }
 }
 
-/// Unlocks the body: runs the KDF and returns a verifying reader, plus whether the
-/// header copy had to be used.
-fn body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> {
+/// The decrypted payload: the verifying body reader, decompressing it if the file was
+/// compressed. Authentication is always checked on the body underneath.
+enum Payload {
+    Raw(Body),
+    Zstd(zstd::stream::read::Decoder<'static, BufReader<Body>>),
+}
+
+impl Read for Payload {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Payload::Raw(b) => b.read(buf),
+            Payload::Zstd(d) => d.read(buf),
+        }
+    }
+}
+
+impl Payload {
+    fn new(body: Body, compressed: bool) -> Result<Self> {
+        Ok(if compressed {
+            Payload::Zstd(compress::decoder(body)?)
+        } else {
+            Payload::Raw(body)
+        })
+    }
+
+    fn body(&self) -> &Body {
+        match self {
+            Payload::Raw(b) => b,
+            Payload::Zstd(d) => d.get_ref().get_ref(),
+        }
+    }
+
+    fn auth_failed(&self) -> bool {
+        self.body().auth_failed()
+    }
+
+    fn failure(&self) -> Error {
+        self.body().failure()
+    }
+
+    /// Reads the body to the end and checks everything; returns how many chunks were
+    /// repaired. For compressed files, call after the decompressed data is consumed.
+    fn finish(self) -> Result<usize> {
+        match self {
+            Payload::Raw(b) => b.finish(),
+            Payload::Zstd(d) => d.finish().into_inner().finish(),
+        }
+    }
+}
+
+/// Unlocks the payload: runs the KDF and returns a verifying (and, if needed,
+/// decompressing) reader, plus whether the header copy had to be used.
+fn body_reader(opened: Opened, creds: &Credentials) -> Result<(Payload, bool)> {
+    let compressed = opened.header.compressed();
+    let (body, used_copy) = raw_body_reader(opened, creds)?;
+    Ok((Payload::new(body, compressed)?, used_copy))
+}
+
+fn raw_body_reader(opened: Opened, creds: &Credentials) -> Result<(Body, bool)> {
     match &opened.header {
         AnyHeader::V1(h, raw) => {
             let key = creds.v1_key(&h.kdf, &h.salt)?;
@@ -592,11 +698,47 @@ pub fn decrypt(
     }
 }
 
-/// Checks that `input` decrypts and authenticates completely with `creds`,
-/// without writing anything.
+/// What [`verify`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    /// Damaged chunks that recovery data could rebuild (0 for an intact file).
+    pub repaired_chunks: usize,
+    /// The header at the start is damaged; the copy at the end works.
+    pub used_header_copy: bool,
+}
+
+impl Verified {
+    /// True if the file is readable only thanks to its recovery data.
+    pub fn was_repaired(&self) -> bool {
+        self.repaired_chunks > 0 || self.used_header_copy
+    }
+}
+
+/// Checks that `input` decrypts and authenticates completely with `creds`, without
+/// writing anything. For files with recovery data, also reports damage that decrypting
+/// would repair (the file itself is not changed).
+pub fn verify(input: &Path, creds: &Credentials) -> Result<Verified> {
+    let (mut reader, used_header_copy) = body_reader(open_encrypted(input)?, creds)?;
+    if let Payload::Zstd(_) = reader {
+        // Decompress too: the compressed stream itself must be well-formed.
+        if let Err(e) = io::copy(&mut reader, &mut io::sink()) {
+            return Err(if reader.auth_failed() {
+                reader.failure()
+            } else {
+                Error::Io(e)
+            });
+        }
+    }
+    let repaired_chunks = reader.finish()?;
+    Ok(Verified {
+        repaired_chunks,
+        used_header_copy,
+    })
+}
+
+/// Like [`verify`], without the repair report.
 pub fn verify_path(input: &Path, creds: &Credentials) -> Result<()> {
-    let (reader, _) = body_reader(open_encrypted(input)?, creds)?;
-    reader.finish().map(|_| ())
+    verify(input, creds).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -639,7 +781,11 @@ pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> 
     drop(opened);
     let old_bytes = header.to_bytes();
     let (index, data_key) = keys::unlock(old, &header)?;
-    let kdf = header.slots[index].kdf;
+    let kdf = header.slots[index]
+        .as_password()
+        .expect("unlock only opens password slots")
+        .kdf;
+    // Only this slot is replaced; others, including types from later versions, are kept.
     header.slots[index] = keys::new_slot(new, kdf, &header.fixed_bytes(), &data_key)?;
     let new_bytes = header.to_bytes();
     debug_assert_eq!(old_bytes.len(), new_bytes.len());
@@ -785,25 +931,9 @@ pub fn file_in_use(path: &Path) -> bool {
     }
 }
 
-fn remove_file_forced(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            let mut perms = fs::metadata(path)?.permissions();
-            if !perms.readonly() {
-                return Err(first);
-            }
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms)?;
-            fs::remove_file(path)
-        }
-    }
-}
-
 /// Encrypts `input` (file or folder), verifies the result decrypts with `creds`,
-/// and only then deletes the original. This is a normal delete, not a secure wipe,
-/// and it bypasses the Recycle Bin. Refuses up front if anything is open elsewhere,
+/// and only then deletes the original, overwriting it first (see [`wipe`]). It
+/// bypasses the Recycle Bin. Refuses up front if anything is open elsewhere,
 /// so the encrypted copy can't miss changes still being written.
 pub fn encrypt_and_delete(
     input: &Path,
@@ -844,7 +974,7 @@ pub fn encrypt_and_delete(
         let _ = fs::remove_file(&tmp_enc);
         return Err(e);
     }
-    remove_file_forced(input).map_err(|e| {
+    wipe::wipe_file(input).map_err(|e| {
         Error::Usage(format!(
             "encrypted to {}, but could not delete the original {} ({e})",
             output.display(),
@@ -870,31 +1000,6 @@ fn unused_sibling(parent: &Path, base: &std::ffi::OsStr, tag: &str) -> PathBuf {
     unreachable!()
 }
 
-/// Deletes a folder tree, clearing read-only attributes if the first attempt fails.
-fn remove_tree(dir: &Path) -> io::Result<()> {
-    if fs::remove_dir_all(dir).is_ok() {
-        return Ok(());
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in fs::read_dir(&d)?.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&path, perms);
-                }
-                if meta.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-    }
-    fs::remove_dir_all(dir)
-}
-
 /// Re-encrypts a previously decrypted folder back into `enc_path`, then deletes the
 /// decrypted folder. Steps, in order:
 ///
@@ -902,7 +1007,7 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
 /// 2. Rename the folder to a hidden staging name. Windows refuses this while anything
 ///    inside is in use ([`Error::FolderInUse`]), and it stops further edits meanwhile.
 /// 3. Encrypt to a temporary file, verify it decrypts, then replace `enc_path`.
-/// 4. Delete the decrypted folder.
+/// 4. Delete the decrypted folder, overwriting its files first (see [`wipe`]).
 ///
 /// If steps 1–3 fail, the folder is put back exactly where it was and `enc_path` is
 /// unchanged.
@@ -968,7 +1073,7 @@ pub fn relock_folder(
         return Err(e);
     }
 
-    remove_tree(&staging).map_err(|e| {
+    wipe::wipe_tree(&staging).map_err(|e| {
         Error::Usage(format!(
             "folder was encrypted to {}, but the decrypted copy could not be fully \
              deleted; remove {} manually ({e})",
