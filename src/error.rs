@@ -18,6 +18,9 @@ pub enum Error {
     #[error("invalid header: {0}")]
     InvalidHeader(&'static str),
 
+    #[error("this file uses features from a newer version of Radlock; update Radlock to open it")]
+    NeedsNewerVersion,
+
     #[error("file is too short to be a Radlock file")]
     Truncated,
 

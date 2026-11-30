@@ -413,7 +413,7 @@ the same file (a recovery key, say) without changing the format.
 | 4 | 1 | Format version | `2` |
 | 5 | 1 | Algorithm ID | `1` = XChaCha20-Poly1305, STREAM-BE32; `2` = the same plus [recovery data](#recovery-data-layout) |
 | 6 | 1 | Payload kind | `0` = single file, `1` = tar archive of a folder |
-| 7 | 1 | Reserved | must be `0` |
+| 7 | 1 | Feature flags | `0` in this version; a set bit means a feature from a later version |
 | 8 | 4 | Chunk size (plaintext bytes) | u32 |
 | 12 | 19 | Nonce prefix | random; STREAM appends a 4-byte counter and a 1-byte "last" flag |
 | 31 | 1 | Key slot count | 1–8 |
@@ -425,7 +425,7 @@ Bytes 0–30 are the **fixed part**. A file with one slot has a 136-byte header.
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
-| 0 | 1 | Slot type | `1` = password, `2` = password + keyfile |
+| 0 | 1 | Slot type | `1` = password, `2` = password + keyfile; see below for other values |
 | 1 | 3 | Reserved | must be `0` |
 | 4 | 4 | Argon2 memory cost (KiB) | u32 |
 | 8 | 4 | Argon2 iterations | u32 |
@@ -433,6 +433,10 @@ Bytes 0–30 are the **fixed part**. A file with one slot has a 136-byte header.
 | 16 | 16 | Salt | random |
 | 32 | 24 | Wrap nonce | random |
 | 56 | 48 | Wrapped data key | 32-byte key + 16-byte Poly1305 tag |
+
+The layout above is for slot types 1 and 2. Other slot types are reserved for later
+versions: Radlock skips them when unlocking and keeps them unchanged when changing a
+password, so a file still opens with any password slot it has. Type `0` is invalid.
 
 **Unlocking a slot.**
 
@@ -528,6 +532,8 @@ associated data.
 
 **Versioning.** Any incompatible change bumps the format version byte, and a new cipher
 gets a new algorithm ID. Decryptors reject unknown versions and IDs with a clear error.
+New optional features use a feature flag (refused by older versions with "update
+Radlock") or a new key slot type (skipped by older versions).
 
 > **Honest disclaimer:** Radlock is built on well-established, audited Rust
 > cryptography libraries ([RustCrypto](https://github.com/RustCrypto)), but

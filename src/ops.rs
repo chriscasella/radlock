@@ -639,7 +639,11 @@ pub fn change_credentials(path: &Path, old: &Credentials, new: &Credentials) -> 
     drop(opened);
     let old_bytes = header.to_bytes();
     let (index, data_key) = keys::unlock(old, &header)?;
-    let kdf = header.slots[index].kdf;
+    let kdf = header.slots[index]
+        .as_password()
+        .expect("unlock only opens password slots")
+        .kdf;
+    // Only this slot is replaced; others, including types from later versions, are kept.
     header.slots[index] = keys::new_slot(new, kdf, &header.fixed_bytes(), &data_key)?;
     let new_bytes = header.to_bytes();
     debug_assert_eq!(old_bytes.len(), new_bytes.len());

@@ -1179,3 +1179,79 @@ mod combined_items {
         assert!(!out.exists());
     }
 }
+
+/// Files written by a later version may carry key slot types this version doesn't know.
+mod newer_slot_types {
+    use super::*;
+    use radlock::header::{read_header, AnyHeader, Slot, SLOT_LEN};
+
+    /// Rewrites `enc` with an extra slot of `kind` in front of its own. The body
+    /// authenticates only the header's fixed part, so it is reused byte for byte.
+    fn add_unknown_slot(enc: &Path, kind: u8) -> [u8; SLOT_LEN] {
+        let bytes = fs::read(enc).unwrap();
+        let mut r = bytes.as_slice();
+        let AnyHeader::V2(mut h) = read_header(&mut r).unwrap() else {
+            panic!("expected v2")
+        };
+        let mut raw = [0xC3; SLOT_LEN];
+        raw[0] = kind;
+        h.slots.insert(0, Slot::Unknown(Box::new(raw)));
+        let mut out = h.to_bytes();
+        out.extend_from_slice(r);
+        fs::write(enc, out).unwrap();
+        raw
+    }
+
+    fn encrypted() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.bin");
+        let original = data(3 * CHUNK as usize + 9);
+        fs::write(&plain, &original).unwrap();
+        let enc = encrypt_path(&plain, None, &pw(), &opts()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        (dir, enc, original)
+    }
+
+    #[test]
+    fn file_still_opens_with_the_password() {
+        let (dir, enc, original) = encrypted();
+        add_unknown_slot(&enc, 42);
+        assert!(!radlock::needs_keyfile(&enc).unwrap());
+        let out = dir.path().join("out.bin");
+        decrypt_path(&enc, Some(&out), &pw(), false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn changing_the_password_keeps_the_unknown_slot() {
+        let (dir, enc, original) = encrypted();
+        let raw = add_unknown_slot(&enc, 42);
+        let new = Credentials::password(b"another password");
+        radlock::change_credentials(&enc, &pw(), &new).unwrap();
+
+        let AnyHeader::V2(h) = read_header(&mut fs::File::open(&enc).unwrap()).unwrap() else {
+            panic!("expected v2")
+        };
+        assert_eq!(h.slots[0], Slot::Unknown(Box::new(raw)));
+        let out = dir.path().join("out.bin");
+        decrypt_path(&enc, Some(&out), &new, false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn only_unknown_slots_asks_for_a_newer_version() {
+        let (dir, enc, _) = encrypted();
+        add_unknown_slot(&enc, 42);
+        // Replace the password slot (now second) with another unknown one.
+        let mut bytes = fs::read(&enc).unwrap();
+        let second = radlock::header::FIXED_LEN + 1 + SLOT_LEN;
+        bytes[second] = 43;
+        fs::write(&enc, bytes).unwrap();
+        let out = dir.path().join("out.bin");
+        assert!(matches!(
+            decrypt_path(&enc, Some(&out), &pw(), false),
+            Err(Error::NeedsNewerVersion)
+        ));
+        assert!(!out.exists());
+    }
+}
