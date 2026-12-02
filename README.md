@@ -52,6 +52,7 @@ Argon2id).
 - [Installation](#installation)
 - [Using Radlock in Explorer](#using-radlock-in-explorer)
 - [Using the command line](#using-the-command-line)
+- [Use with AI assistants](#use-with-ai-assistants)
 - [Security](#security)
 - [Troubleshooting & FAQ](#troubleshooting--faq)
 - [Uninstalling](#uninstalling)
@@ -93,6 +94,9 @@ Argon2id).
   encrypted, often to a fraction of their size. Photos, video and zip files, which
   don't shrink, are left as they are. There's nothing to set.
 - **Command-line tool included** for scripting and power users.
+- **Works with AI assistants.** Claude and other MCP clients can encrypt, decrypt and
+  check files for you, while you type the password in Radlock's own window. The
+  assistant never sees it.
 
 ## Installation
 
@@ -337,6 +341,7 @@ radlock decrypt <file.radlock>       [-o <output>] [--force] [--keyfile <file>]
 radlock change-password <file.radlock> [--keyfile <current>] [--new-keyfile <file> | --remove-keyfile]
 radlock verify <file.radlock>        [--keyfile <file>]
 radlock passphrase [--words N]       # print a random passphrase (default 6 words)
+radlock mcp                      # MCP server for AI assistants (see below)
 radlock install-menu             # Windows: add Explorer integration
 radlock uninstall-menu           # Windows: remove it
 ```
@@ -382,6 +387,48 @@ Run `radlock --help` or `radlock <command> --help` for details.
 > The examples assume `radlock` is on your `PATH`. `install-menu` puts it in
 > `%LOCALAPPDATA%\Programs\Radlock`; add that folder to your `PATH`, or run
 > `cargo install --path .` to install it into Cargo's bin folder, or use the full path.
+
+## Use with AI assistants
+
+`radlock mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so
+Claude Code, Claude Desktop and other MCP clients can lock, unlock and check files for
+you: "encrypt everything in Taxes/2025", "is this backup still good?".
+
+**Your password never goes through the assistant.** No tool takes a password or keyfile,
+and none returns one. When one is needed, Radlock's normal window opens on your screen
+with the file filled in. You type the password and click the button there, and the
+assistant only hears the outcome ("Saved C:\...\Taxes.radlock", "cancelled"). Nothing is
+encrypted or decrypted unless you click, and deleting originals or replacing files stays
+your choice in the window.
+
+| Tool | What it does | Window? |
+|------|--------------|---------|
+| `inspect` | Reads a `.radlock` file's header: file or folder, size, compressed, recovery data, needs a keyfile. | No |
+| `verify` | Checks a file opens with your password and is intact, writing nothing. | Yes |
+| `encrypt` | Encrypts one or more files or folders. | Yes |
+| `decrypt` | Decrypts a `.radlock` file next to it. A folder stays unlocked in the window as usual. | Yes |
+
+**Claude Code** (PowerShell):
+
+```powershell
+claude mcp add --scope user radlock -- "$env:LOCALAPPDATA\Programs\Radlock\radlock.exe" mcp
+```
+
+**Claude Desktop:** add this to `%APPDATA%\Claude\claude_desktop_config.json` (use your
+own user name), then restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "radlock": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Radlock\\radlock.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Other MCP clients: run `radlock.exe mcp` as a stdio server.
 
 ## Security
 

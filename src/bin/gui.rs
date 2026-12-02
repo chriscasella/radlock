@@ -13,12 +13,15 @@
 mod batch;
 #[path = "gui/relock.rs"]
 mod relock;
+#[path = "gui/report.rs"]
+mod report;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
     change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect, Credentials,
     EncryptOptions, Error, PayloadKind, Progress, Stage as JobStage, Verified,
 };
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -1079,10 +1082,15 @@ struct App {
     more_open: bool,
     /// How far the running job (encrypt, decrypt or test) has got.
     progress: Progress,
+    /// Opened with `test`: the decrypt window can only test the file (for
+    /// `radlock mcp`'s verify).
+    test_only: bool,
+    /// Where to tell `radlock mcp` how it ended, if it opened this window.
+    report: report::Report,
 }
 
 impl App {
-    fn new(action: Action, target: PathBuf) -> Self {
+    fn new(action: Action, target: PathBuf, test_only: bool, report: report::Report) -> Self {
         // An unreadable header is reported when decrypting; assume defaults here.
         let info = (action == Action::Decrypt)
             .then(|| inspect(&target).ok())
@@ -1119,6 +1127,8 @@ impl App {
             more_open: false,
             progress: Progress::new(),
             target,
+            test_only,
+            report,
         }
     }
 
@@ -1294,7 +1304,18 @@ impl App {
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         if let TestState::Running(rx) = &self.test {
             if let Ok(result) = rx.try_recv() {
-                self.test = TestState::Done(result.map_err(|e| friendly_error(&e)));
+                let result = result.map_err(|e| friendly_error(&e));
+                if self.test_only {
+                    match &result {
+                        Ok(v) => self.report.done(json!({
+                            "repaired_chunks": v.repaired_chunks,
+                            "used_header_copy": v.used_header_copy,
+                            "notes": verify_notes(v),
+                        })),
+                        Err(msg) => self.report.failed_attempt(msg),
+                    }
+                }
+                self.test = TestState::Done(result);
             }
         }
         match &mut self.stage {
@@ -1366,6 +1387,19 @@ impl App {
                     }
                     Err(e) => Stage::Form(FormStatus::Failed(friendly_error(&e))),
                 };
+                match &self.stage {
+                    Stage::Finished(f) if !changing => self.report.done(json!({
+                        "output": f.output.display().to_string(),
+                        "notes": f.notes,
+                    })),
+                    Stage::Unlocked(s) => self.report.done(json!({
+                        "output": s.folder.display().to_string(),
+                        "unlocked": true,
+                        "notes": s.notice,
+                    })),
+                    Stage::Form(FormStatus::Failed(msg)) => self.report.failed_attempt(msg),
+                    _ => {}
+                }
             }
             Stage::Unlocked(s) => {
                 let Ok(relock::Outcome { result, auto }) = s.outcomes.try_recv() else {
@@ -1479,7 +1513,11 @@ impl App {
     }
 
     fn form_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let verb = self.action.verb();
+        let verb = if self.test_only {
+            "Test"
+        } else {
+            self.action.verb()
+        };
         let kind = match self.action {
             Action::Encrypt if self.target.is_dir() => "folder",
             Action::Decrypt if self.decrypts_folder => "folder",
@@ -1582,7 +1620,8 @@ impl App {
                 Action::Encrypt => radlock::ops::default_encrypt_output(&self.target),
                 Action::Decrypt => radlock::ops::default_decrypt_output(&self.target),
             };
-            let existing = output.ok().filter(|o| o.exists());
+            // Testing writes nothing, so an existing output doesn't matter.
+            let existing = output.ok().filter(|o| o.exists() && !self.test_only);
             match &existing {
                 // Existing folders are never replaced; say where it will go instead.
                 Some(out) if self.decrypts_folder => {
@@ -1696,7 +1735,8 @@ impl App {
         }
 
         let problem = self.validation_error();
-        if self.action == Action::Decrypt && !working {
+        // Opened for one job by `radlock mcp`: no side trips to other jobs.
+        if self.action == Action::Decrypt && !working && !self.test_only {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1708,12 +1748,14 @@ impl App {
                 if test.clicked() {
                     self.start_test_job(ctx);
                 }
-                link_separator(ui);
-                if link_button(ui, "Change password\u{2026}").clicked() {
-                    self.mode = Mode::ChangePassword;
-                    self.focus_requested = false;
-                    self.stage = Stage::Form(FormStatus::Idle);
-                    self.test = TestState::Idle;
+                if !self.report.wanted() {
+                    link_separator(ui);
+                    if link_button(ui, "Change password\u{2026}").clicked() {
+                        self.mode = Mode::ChangePassword;
+                        self.focus_requested = false;
+                        self.stage = Stage::Form(FormStatus::Idle);
+                        self.test = TestState::Idle;
+                    }
                 }
             });
         }
@@ -1731,8 +1773,12 @@ impl App {
         });
 
         if submit && !working && problem.is_none() {
-            self.test = TestState::Idle;
-            self.start_form_job(ctx);
+            if self.test_only {
+                self.start_test_job(ctx);
+            } else {
+                self.test = TestState::Idle;
+                self.start_form_job(ctx);
+            }
         }
     }
 
@@ -2103,6 +2149,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.report.raise_once(ctx);
         self.poll_jobs(ctx);
         self.handle_close_request(ctx);
         self.take_dropped_keyfile(ctx);
@@ -2132,23 +2179,48 @@ impl eframe::App for App {
 
 enum Launch {
     /// One path: the usual window. Several: one batch window for all of them.
-    Run(Action, Vec<PathBuf>),
+    Run {
+        action: Action,
+        paths: Vec<PathBuf>,
+        /// `test <file>`: the decrypt window, for testing the file only.
+        test_only: bool,
+        /// `--report <file>`: where to say how it ended (see `report`).
+        report: Option<PathBuf>,
+    },
     /// Started with no arguments (e.g. double-clicked after download).
     Setup,
     Usage,
 }
 
 fn parse_args() -> Launch {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    parse_args_from(std::env::args_os().skip(1).collect())
+}
+
+fn parse_args_from(mut args: Vec<std::ffi::OsString>) -> Launch {
+    // `--report <file>` may come anywhere (radlock mcp puts it last).
+    let mut report = None;
+    if let Some(i) = args.iter().position(|a| a == "--report") {
+        if i + 1 < args.len() {
+            report = Some(PathBuf::from(args.remove(i + 1)));
+        }
+        args.remove(i);
+    }
     let paths = |a: &[std::ffi::OsString]| a.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let run = |action, paths, test_only| Launch::Run {
+        action,
+        paths,
+        test_only,
+        report: report.clone(),
+    };
     match args.as_slice() {
-        [] if cfg!(windows) => Launch::Setup,
+        [] if cfg!(windows) && report.is_none() => Launch::Setup,
         [verb, rest @ ..] if verb == "encrypt" && !rest.is_empty() => {
-            Launch::Run(Action::Encrypt, paths(rest))
+            run(Action::Encrypt, paths(rest), false)
         }
         [verb, rest @ ..] if verb == "decrypt" && !rest.is_empty() => {
-            Launch::Run(Action::Decrypt, paths(rest))
+            run(Action::Decrypt, paths(rest), false)
         }
+        [verb, file] if verb == "test" => run(Action::Decrypt, vec![PathBuf::from(file)], true),
         // Bare paths ("Open with", drag onto the exe): decrypt if they're all .radlock.
         [_, ..] => {
             let all = paths(&args);
@@ -2156,14 +2228,12 @@ fn parse_args() -> Launch {
                 p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case(radlock::ops::EXTENSION))
             });
-            Launch::Run(
-                if all_enc {
-                    Action::Decrypt
-                } else {
-                    Action::Encrypt
-                },
-                all,
-            )
+            let action = if all_enc {
+                Action::Decrypt
+            } else {
+                Action::Encrypt
+            };
+            run(action, all, false)
         }
         _ => Launch::Usage,
     }
@@ -2174,9 +2244,15 @@ fn main() -> eframe::Result {
     // First-frame estimate only; the window then sizes itself to its content.
     let height = match &launch {
         // Start small: the window grows to fit its content (it never shrinks).
-        Launch::Run(_, paths) if paths.len() > 1 => 300.0,
-        Launch::Run(Action::Encrypt, _) => 380.0,
-        Launch::Run(Action::Decrypt, _) => 270.0,
+        Launch::Run { paths, .. } if paths.len() > 1 => 300.0,
+        Launch::Run {
+            action: Action::Encrypt,
+            ..
+        } => 380.0,
+        Launch::Run {
+            action: Action::Decrypt,
+            ..
+        } => 270.0,
         Launch::Setup => 300.0,
         Launch::Usage => 220.0,
     };
@@ -2202,11 +2278,26 @@ fn main() -> eframe::Result {
             apply_theme(&cc.egui_ctx);
             let logo = load_logo(&cc.egui_ctx);
             Ok(match launch {
-                Launch::Run(action, mut paths) if paths.len() == 1 => {
+                Launch::Run {
+                    action,
+                    mut paths,
+                    test_only,
+                    report,
+                } if paths.len() == 1 => {
+                    let report = report::Report::new(report);
                     let path = paths.remove(0);
-                    Box::new(App::new(action, path)) as Box<dyn eframe::App>
+                    Box::new(App::new(action, path, test_only, report)) as Box<dyn eframe::App>
                 }
-                Launch::Run(action, paths) => Box::new(batch::BatchApp::new(action, paths)),
+                Launch::Run {
+                    action,
+                    paths,
+                    report,
+                    ..
+                } => Box::new(batch::BatchApp::new(
+                    action,
+                    paths,
+                    report::Report::new(report),
+                )),
                 #[cfg(windows)]
                 Launch::Setup => Box::new(Setup::new(logo)),
                 #[cfg(not(windows))]
@@ -2481,5 +2572,51 @@ mod tests {
             let p = suggested_passphrase().unwrap();
             assert_eq!(password_strength(&p).1, "Strong", "{}", p.as_str());
         }
+    }
+
+    fn args(a: &[&str]) -> Launch {
+        parse_args_from(a.iter().map(std::ffi::OsString::from).collect())
+    }
+
+    #[test]
+    fn report_flag_is_taken_out_wherever_it_is() {
+        let Launch::Run {
+            action,
+            paths,
+            test_only,
+            report,
+        } = args(&["encrypt", "a", "b", "--report", "r.json"])
+        else {
+            panic!("not a run");
+        };
+        assert!(action == Action::Encrypt && !test_only);
+        assert_eq!(paths, [PathBuf::from("a"), PathBuf::from("b")]);
+        assert_eq!(report, Some(PathBuf::from("r.json")));
+
+        let Launch::Run { paths, report, .. } = args(&["--report", "r.json", "decrypt", "x.radlock"])
+        else {
+            panic!("not a run");
+        };
+        assert_eq!(paths, [PathBuf::from("x.radlock")]);
+        assert_eq!(report, Some(PathBuf::from("r.json")));
+    }
+
+    #[test]
+    fn test_opens_the_decrypt_window_for_testing_only() {
+        let Launch::Run {
+            action,
+            test_only,
+            report,
+            ..
+        } = args(&["test", "x.radlock"])
+        else {
+            panic!("not a run");
+        };
+        assert!(action == Action::Decrypt && test_only && report.is_none());
+        // Plain launches are unchanged.
+        assert!(matches!(
+            args(&["decrypt", "x.radlock"]),
+            Launch::Run { test_only: false, report: None, .. }
+        ));
     }
 }

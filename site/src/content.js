@@ -15,6 +15,7 @@ export const features = [
   ['Keyfile, if you want one', 'Require a second file (a photo on a USB stick, say) as well as the password. Neither works without the other.'],
   ['Recovery data', 'About 6% extra lets Radlock repair a few bad sectors and keeps a spare copy of the header. Repaired data is checked like any other.'],
   ['Password changes in a second', 'Only the header is rewritten, so changing the password on a 20 GB file is as quick as on a small one.'],
+  ['Works with AI assistants', 'Claude and other MCP clients can encrypt, decrypt and check files for you. You type the password in Radlock\'s own window, so the assistant never sees it.'],
   ['Refuses damaged files', 'If a file has been edited, cut short or rearranged, decryption stops with an error instead of giving you corrupted data.'],
 ]
 
