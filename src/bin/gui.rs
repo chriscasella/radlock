@@ -11,12 +11,13 @@
 
 #[path = "gui/batch.rs"]
 mod batch;
+#[path = "gui/relock.rs"]
+mod relock;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Ui};
 use radlock::{
-    change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect,
-    relock_folder, Credentials, EncryptOptions, Error, PayloadKind, Progress, Stage as JobStage,
-    Verified,
+    change_credentials, encrypt_and_delete, encrypt_path, free_path, inspect, Credentials,
+    EncryptOptions, Error, PayloadKind, Progress, Stage as JobStage, Verified,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -995,16 +996,19 @@ struct SessionError {
 struct Session {
     folder: PathBuf,
     enc: PathBuf,
-    /// Password and keyfile hash to re-encrypt with; zeroized when dropped.
-    creds: Credentials,
-    /// Re-encrypt with recovery data, as the file had it.
-    recovery: bool,
+    /// Runs Close and Encrypt (it holds the password and keyfile hash to re-encrypt
+    /// with, zeroized when dropped).
+    relocker: relock::Relocker,
+    /// Finished Close and Encrypt attempts, from the button or automatic.
+    outcomes: Receiver<relock::Outcome>,
+    /// Relocks the folder when Windows locks or sleeps. None where that isn't detected.
+    watcher: Option<relock::Watcher>,
     /// Shown above the session controls (e.g. the file was repaired when opened).
     notice: Vec<String>,
-    job: Option<Receiver<Result<(), Error>>>,
-    /// How far Close and Encrypt has got.
-    progress: Progress,
     error: Option<SessionError>,
+    /// The window was raised above others after an automatic relock failed; it goes
+    /// back to normal on the next click.
+    on_top: bool,
     /// The user tried to close the window while the folder is still decrypted.
     confirm_close: bool,
     /// Close the window automatically once re-encryption succeeds.
@@ -1277,31 +1281,13 @@ impl App {
         self.stage = Stage::Form(FormStatus::Working(rx));
     }
 
-    fn start_relock(&mut self, ctx: &egui::Context) {
+    fn start_relock(&mut self) {
         let Stage::Unlocked(s) = &mut self.stage else {
             return;
         };
-        if s.job.is_some() {
-            return;
+        if s.relocker.start() {
+            s.error = None;
         }
-        let (tx, rx) = channel();
-        let folder = s.folder.clone();
-        let enc = s.enc.clone();
-        let creds = s.creds.clone();
-        s.progress = Progress::new();
-        let opts = EncryptOptions {
-            recovery: s.recovery,
-            progress: s.progress.clone(),
-            ..Default::default()
-        };
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            let r = relock_folder(&folder, &enc, &creds, &opts);
-            let _ = tx.send(r);
-            ctx2.request_repaint();
-        });
-        s.job = Some(rx);
-        s.error = None;
     }
 
     /// Moves finished background work into the UI state.
@@ -1338,15 +1324,22 @@ impl App {
                         notes,
                     }) if self.action == Action::Decrypt && output.is_dir() => {
                         open_in_explorer(&output);
+                        let (relocker, outcomes) = relock::Relocker::new(
+                            output.clone(),
+                            self.target.clone(),
+                            creds,
+                            inspect(&self.target).is_ok_and(|i| i.recovery),
+                            ctx.clone(),
+                        );
                         Stage::Unlocked(Session {
                             folder: output,
                             enc: self.target.clone(),
-                            creds,
-                            recovery: inspect(&self.target).is_ok_and(|i| i.recovery),
+                            watcher: relock::Watcher::start(relocker.clone()),
+                            relocker,
+                            outcomes,
                             notice: notes,
-                            job: None,
-                            progress: Progress::new(),
                             error: None,
+                            on_top: false,
                             confirm_close: false,
                             close_when_done: false,
                             opened_at: Instant::now(),
@@ -1373,15 +1366,24 @@ impl App {
                 };
             }
             Stage::Unlocked(s) => {
-                let Some(rx) = &s.job else { return };
-                let Ok(result) = rx.try_recv() else { return };
-                s.job = None;
+                let Ok(relock::Outcome { result, auto }) = s.outcomes.try_recv() else {
+                    return;
+                };
                 match result {
                     Ok(()) => {
+                        let mut notes = vec!["The decrypted folder was removed.".to_string()];
+                        if let Some(reason) = auto {
+                            notes.insert(0, format!("Locked automatically {}.", reason.when()));
+                        }
+                        if s.on_top {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                egui::WindowLevel::Normal,
+                            ));
+                        }
                         let done = Stage::Finished(Finished {
                             title: "Encrypted and closed",
                             output: s.enc.clone(),
-                            notes: vec!["The decrypted folder was removed.".into()],
+                            notes,
                         });
                         let close = s.close_when_done;
                         self.stage = done;
@@ -1393,7 +1395,15 @@ impl App {
                     Err(e) => {
                         let (message, files) = match e {
                             Error::FilesInUse(files) => (
-                                "Close these files first, then try again:".to_string(),
+                                match auto {
+                                    Some(reason) => format!(
+                                        "Radlock tried to lock this folder {}, but these files \
+                                         were still open. Close them, then click Close and \
+                                         Encrypt:",
+                                        reason.when()
+                                    ),
+                                    None => "Close these files first, then try again:".to_string(),
+                                },
                                 files,
                             ),
                             Error::FolderHasLinks(files) => (
@@ -1402,14 +1412,39 @@ impl App {
                                     .to_string(),
                                 files,
                             ),
-                            other => (friendly_error(&other), Vec::new()),
+                            other => match auto {
+                                Some(reason) => (
+                                    format!(
+                                        "Radlock couldn't lock this folder {}: {}",
+                                        reason.when(),
+                                        friendly_error(&other)
+                                    ),
+                                    Vec::new(),
+                                ),
+                                None => (friendly_error(&other), Vec::new()),
+                            },
                         };
+                        s.close_when_done = false;
+                        // Automatic retries come every 30 s: only a new problem flashes.
+                        if auto.is_some()
+                            && s.error
+                                .as_ref()
+                                .is_some_and(|old| old.message == message && old.files == files)
+                        {
+                            return;
+                        }
                         s.error = Some(SessionError {
                             message,
                             files,
                             at: Instant::now(),
                         });
-                        s.close_when_done = false;
+                        if auto.is_some() && !s.on_top {
+                            // So it's the first thing seen on coming back to the PC.
+                            s.on_top = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                egui::WindowLevel::AlwaysOnTop,
+                            ));
+                        }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                             egui::UserAttentionType::Critical,
@@ -1433,7 +1468,7 @@ impl App {
             // A test writes nothing, so closing mid-test is harmless; let it go.
             Stage::Unlocked(s) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if s.job.is_none() {
+                if !s.relocker.busy() {
                     s.confirm_close = true;
                 }
             }
@@ -1867,8 +1902,15 @@ impl App {
         let Stage::Unlocked(s) = &mut self.stage else {
             return;
         };
-        let busy = s.job.is_some();
+        let progress = s.relocker.progress();
+        let busy = progress.is_some();
         let mut relock = false;
+        if s.on_top && ctx.input(|i| i.pointer.any_pressed()) {
+            s.on_top = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+        }
 
         header(
             ui,
@@ -1916,6 +1958,13 @@ impl App {
                 display_name(&s.enc)
             ),
         );
+        if s.watcher.is_some() {
+            ui.label(
+                RichText::new("Locks again when you lock your PC.")
+                    .size(12.0)
+                    .color(palette::TEXT_DIM),
+            );
+        }
         ui.label(
             RichText::new("Save your work in other apps first: some editors can't be detected.")
                 .size(12.0)
@@ -1998,8 +2047,8 @@ impl App {
         } else {
             footer(ui, |ui| {
                 relock |= primary_button(ui, !busy, "Close and Encrypt").clicked();
-                if busy {
-                    footer_progress(ui, &s.progress);
+                if let Some(progress) = &progress {
+                    footer_progress(ui, progress);
                 }
             });
         }
@@ -2008,7 +2057,7 @@ impl App {
             if let Stage::Unlocked(s) = &mut self.stage {
                 s.confirm_close = false;
             }
-            self.start_relock(ctx);
+            self.start_relock();
         }
     }
 
