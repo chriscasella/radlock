@@ -68,7 +68,8 @@ Argon2id).
   one window, each separately or combined into a single `.radlock`.
 - **Unlocked folder sessions.** Decrypt a folder, work on your files, then click
   **Close and Encrypt** to lock it back up with the same password and keyfile. Radlock warns
-  you if any files are still open in another program first.
+  you if any files are still open in another program first, and locks it again by itself
+  when you lock your PC or it goes to sleep.
 - **Optional keyfile.** Pair the password with any file (a photo, a document, a file
   on a USB stick) so that both are needed to decrypt: two-factor file encryption.
 - **Optional recovery data.** About 6% extra lets Radlock repair small damage, like a
@@ -250,6 +251,13 @@ Edit, add, or delete files as you like. When you're done, click **Close and Encr
   (and keyfile),
   the new file is verified, and the decrypted folder is overwritten and deleted.
 
+**It locks again when you lock your PC.** If you lock Windows (Win+L) or it goes to
+sleep while the folder is unlocked, Radlock runs Close and Encrypt for you. If a file is
+still open in another program, nothing is changed: Radlock tries again every 30 seconds
+while the PC stays locked, and when you come back the window is on top, listing the files
+to close. Windows gives programs only a moment before sleeping, so a big folder may finish
+encrypting just after the PC wakes up.
+
 If you close the window while the folder is unlocked, Radlock asks whether to
 **Close and Encrypt**, **Leave decrypted**, or go **Back**. It won't silently leave your
 files exposed.
@@ -399,7 +407,8 @@ Run `radlock --help` or `radlock <command> --help` for details.
   depends on its contents (that's what compression does). For files at rest that's
   harmless; if it matters to you, use `--no-compress`.
 - **Malware or someone with access to your unlocked computer.** While a folder is
-  decrypted, its files are ordinary files on disk.
+  decrypted, its files are ordinary files on disk. Locking your PC locks the folder
+  again, but only while the Radlock window is still open.
 - **Every leftover copy.** When Radlock deletes an original (or an unlocked folder), it
   overwrites each file with random data first. On hard drives and most USB sticks that
   erases it. But SSDs move data around internally, cloud folders (OneDrive, Dropbox)

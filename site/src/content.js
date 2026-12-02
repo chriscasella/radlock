@@ -11,7 +11,7 @@ export const features = [
   ['Files and folders', 'A folder becomes a single .radlock file, so file names, sizes and the folder layout are hidden too, not just the contents.'],
   ['In the right-click menu', 'Encrypt with Radlock on any file or folder. Double-click a .radlock file to open it. On Windows 11 it sits on the main menu, not under Show more options.'],
   ['Many items at once', 'Select up to 100 files and folders and encrypt them in one window, each on its own or combined into one file.'],
-  ['Lock it back up', 'Decrypt a folder, work in it, then click Close and Encrypt. Radlock lists any files still open in other programs before it re-encrypts.'],
+  ['Lock it back up', 'Decrypt a folder, work in it, then click Close and Encrypt. Radlock lists any files still open in other programs before it re-encrypts, and locks it again by itself when you lock your PC.'],
   ['Keyfile, if you want one', 'Require a second file (a photo on a USB stick, say) as well as the password. Neither works without the other.'],
   ['Recovery data', 'About 6% extra lets Radlock repair a few bad sectors and keeps a spare copy of the header. Repaired data is checked like any other.'],
   ['Password changes in a second', 'Only the header is rewritten, so changing the password on a 20 GB file is as quick as on a small one.'],
