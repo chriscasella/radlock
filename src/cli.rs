@@ -86,6 +86,10 @@ pub enum Command {
                   radlock::passphrase::MIN_WORDS as i64..=radlock::passphrase::MAX_WORDS as i64))]
         words: u8,
     },
+    /// Run an MCP server on stdin/stdout, so AI assistants (Claude Code, Claude Desktop
+    /// and other MCP clients) can encrypt, decrypt and check files. Passwords are typed
+    /// in Radlock's own window, never given to the assistant
+    Mcp,
     /// Add "Encrypt/Decrypt with Radlock" to the Explorer right-click menu
     #[cfg(windows)]
     InstallMenu,

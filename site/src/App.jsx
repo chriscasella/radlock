@@ -12,6 +12,10 @@ import {
   VERSION,
   features,
   cliExamples,
+  mcpTools,
+  mcpClaudeCode,
+  mcpDesktopConfig,
+  mcpPrompts,
   fileLayout,
   protects,
   doesNot,
@@ -29,6 +33,7 @@ function Header() {
         </a>
         <nav>
           <a href="#use">Using it</a>
+          <a href="#ai">AI assistants</a>
           <a href="#security">Security</a>
           <a href="#faq">FAQ</a>
           <a href={REPO}>GitHub</a>
@@ -168,24 +173,48 @@ function Line({ text }) {
   if (text.startsWith('#')) return <span className="t-com">{text}</span>
   return text.split(/(\s+)/).map((tok, i) => {
     let cls
-    if (i === 0 && tok === 'radlock') cls = 't-cmd'
+    if (i === 0 && (tok === 'radlock' || tok === 'claude')) cls = 't-cmd'
     else if (i === 2) cls = 't-sub'
     else if (tok.startsWith('-')) cls = 't-flag'
     return cls ? <span key={i} className={cls}>{tok}</span> : tok
   })
 }
 
-function Cli() {
+// A dark code block with a Copy button. `plain` turns off the command highlighting.
+function Term({ title, text, plain = false }) {
   const [copied, setCopied] = useState(false)
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(cliExamples)
+      await navigator.clipboard.writeText(text)
       setCopied(true)
       setTimeout(() => setCopied(false), 1500)
     } catch {
       // Clipboard unavailable (e.g. insecure context); the text is still selectable.
     }
   }
+  return (
+    <div className="term">
+      <div className="term-bar">
+        <span>{title}</span>
+        <button onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+      </div>
+      <pre>
+        <code>
+          {plain
+            ? text
+            : text.split('\n').map((l, i) => (
+                <span key={i}>
+                  <Line text={l} />
+                  {'\n'}
+                </span>
+              ))}
+        </code>
+      </pre>
+    </div>
+  )
+}
+
+function Cli() {
   return (
     <section className="page block">
       <div className="split">
@@ -197,21 +226,96 @@ function Cli() {
             shell history.
           </p>
         </div>
-        <div className="term">
-          <div className="term-bar">
-            <span>PowerShell</span>
-            <button onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
-          </div>
-          <pre>
-            <code>
-              {cliExamples.split('\n').map((l, i) => (
-                <span key={i}>
-                  <Line text={l} />
-                  {'\n'}
-                </span>
-              ))}
-            </code>
-          </pre>
+        <Term title="PowerShell" text={cliExamples} />
+      </div>
+    </section>
+  )
+}
+
+function Assistants() {
+  return (
+    <section className="page block" id="ai">
+      <div className="split">
+        <div className="split-head">
+          <h2>Use with AI assistants</h2>
+          <p className="muted">
+            Claude and other assistants that support MCP (the Model Context Protocol) can
+            encrypt, decrypt and check files for you. Ask in plain words, and Radlock does the
+            work on your PC.
+          </p>
+          <p>
+            <b>Your password never goes through the assistant.</b> When one is needed,
+            Radlock&apos;s own window opens on your screen and you type it there. The assistant
+            only hears the result, and nothing is encrypted or decrypted until you click.
+          </p>
+        </div>
+        <dl className="features">
+          {mcpTools.map(([name, desc, opensWindow]) => (
+            <div key={name}>
+              <dt>
+                <code>{name}</code>
+              </dt>
+              <dd>
+                {desc} {opensWindow ? 'Opens the Radlock window.' : 'No window, no password.'}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+
+      <div className="step">
+        <span className="num" aria-hidden="true">1</span>
+        <div>
+          <h3>Install Radlock</h3>
+          <p>
+            The normal way: run <code>radlock-gui.exe</code> from the download and click{' '}
+            <b>Install</b> (see <a href="#install">Install</a> below). Assistants use that
+            installed copy.
+          </p>
+        </div>
+      </div>
+
+      <div className="step">
+        <span className="num" aria-hidden="true">2</span>
+        <div>
+          <h3>Connect your assistant</h3>
+          <p>
+            <b>Claude Desktop:</b> open <b>Settings → Developer → Edit Config</b>. Add the{' '}
+            <code>radlock</code> entry shown here, with your Windows user name in place of{' '}
+            <code>YOUR-NAME</code>. If the file already has <code>mcpServers</code>, add the
+            entry inside it. Save, then quit Claude Desktop fully and open it again.
+          </p>
+          <p>
+            <b>Claude Code:</b> run the command shown here in PowerShell, once. It works in
+            every project from then on.
+          </p>
+          <p className="muted small">
+            Other MCP clients: add <code>radlock.exe</code> with the argument{' '}
+            <code>mcp</code> as a local (stdio) server. It&apos;s in{' '}
+            <code>%LOCALAPPDATA%\Programs\Radlock</code>.
+          </p>
+        </div>
+        <div className="terms">
+          <Term title="claude_desktop_config.json" text={mcpDesktopConfig} plain />
+          <Term title="PowerShell (Claude Code)" text={mcpClaudeCode} />
+        </div>
+      </div>
+
+      <div className="step">
+        <span className="num" aria-hidden="true">3</span>
+        <div>
+          <h3>Ask</h3>
+          <ul className="prompts">
+            {mcpPrompts.map((p) => (
+              <li key={p}>&ldquo;{p}&rdquo;</li>
+            ))}
+          </ul>
+          <p>
+            For anything that needs your password, the Radlock window pops up with the files
+            filled in. Type the password, pick any options and click the button, or close the
+            window to say no. If you don&apos;t see it, look for Radlock flashing in the
+            taskbar.
+          </p>
         </div>
       </div>
     </section>
@@ -303,7 +407,7 @@ function Faq() {
 
 function Install() {
   return (
-    <section className="band">
+    <section className="band" id="install">
       <div className="page band-inner">
         <div>
           <h2>Install in a minute</h2>
@@ -336,6 +440,7 @@ export default function App() {
         <Features />
         <Usage />
         <Cli />
+        <Assistants />
         <Security />
         <Faq />
         <Install />

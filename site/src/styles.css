@@ -196,6 +196,15 @@ main { counter-reset: section; }
   border-radius: 8px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2), 0 12px 30px rgba(0, 0, 0, 0.18);
 }
+/* AI assistants: setup snippets stacked beside the step, example requests as quotes. */
+.terms { display: grid; gap: 14px; min-width: 0; }
+.prompts { margin: 0 0 1.2rem; padding: 0; list-style: none; }
+.prompts li {
+  margin-bottom: 8px;
+  padding: 4px 0 4px 14px;
+  border-left: 3px solid var(--accent);
+  font-style: italic;
+}
 .icons { display: flex; gap: 28px; margin-top: 8px; }
 .icons figure { margin: 0; text-align: center; font: 0.78rem var(--mono); color: var(--muted); }
 .icons img { display: block; margin: 0 auto 6px; }
@@ -311,7 +320,7 @@ details p { color: var(--muted); margin: -4px 0 16px; }
   .intro { gap: 40px; padding-top: 48px; padding-bottom: 56px; }
   .split, .two { gap: 24px; }
   .step { grid-template-columns: 56px minmax(0, 1fr); }
-  .step .shot { grid-column: 2; margin-top: 16px; }
+  .step .shot, .step .terms { grid-column: 2; margin-top: 16px; }
   .num { font-size: 3.2rem; }
   .layout-bar { flex-direction: column; }
   .seg { flex-direction: row; justify-content: space-between; gap: 12px; padding: 10px 14px; }

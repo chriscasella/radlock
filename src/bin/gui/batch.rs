@@ -64,6 +64,8 @@ pub struct BatchApp {
     /// aren't listed: they're never replaced, they get a free name instead).
     existing_decrypt_outputs: Vec<PathBuf>,
     status: Status,
+    /// Where to tell `radlock mcp` how it ended, if it opened this window.
+    report: report::Report,
 }
 
 /// "report" for report.pdf, "Photos" for a folder.
@@ -78,7 +80,7 @@ fn short_name(p: &Path) -> String {
 }
 
 impl BatchApp {
-    pub fn new(action: Action, items: Vec<PathBuf>) -> Self {
+    pub fn new(action: Action, items: Vec<PathBuf>, report: report::Report) -> Self {
         let keyfile_required = action == Action::Decrypt
             && items
                 .iter()
@@ -118,6 +120,7 @@ impl BatchApp {
             more_open: false,
             existing_decrypt_outputs,
             status: Status::Idle,
+            report,
         }
     }
 
@@ -344,9 +347,13 @@ impl BatchApp {
             Ok(results) => {
                 self.password.clear();
                 self.confirm.clear();
+                self.report.done(report_items(&results));
                 Status::Finished(results)
             }
-            Err(msg) => Status::Failed(msg),
+            Err(msg) => {
+                self.report.failed_attempt(&msg);
+                Status::Failed(msg)
+            }
         };
     }
 
@@ -826,8 +833,25 @@ impl BatchApp {
     }
 }
 
+/// Each item's output or why it failed, for `--report`.
+fn report_items(results: &[ItemResult]) -> serde_json::Value {
+    let items: Vec<_> = results
+        .iter()
+        .map(|r| match &r.outcome {
+            Ok((output, notes)) => json!({
+                "name": r.name,
+                "output": output.display().to_string(),
+                "notes": notes,
+            }),
+            Err(message) => json!({ "name": r.name, "error": message }),
+        })
+        .collect();
+    json!({ "items": items })
+}
+
 impl eframe::App for BatchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.report.raise_once(ctx);
         self.poll();
         // Closing mid-job would abandon it halfway; finish first.
         if ctx.input(|i| i.viewport().close_requested())

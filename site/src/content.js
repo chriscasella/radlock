@@ -15,6 +15,7 @@ export const features = [
   ['Keyfile, if you want one', 'Require a second file (a photo on a USB stick, say) as well as the password. Neither works without the other.'],
   ['Recovery data', 'About 6% extra lets Radlock repair a few bad sectors and keeps a spare copy of the header. Repaired data is checked like any other.'],
   ['Password changes in a second', 'Only the header is rewritten, so changing the password on a 20 GB file is as quick as on a small one.'],
+  ['Works with AI assistants', 'Claude and other MCP clients can encrypt, decrypt and check files for you. You type the password in Radlock\'s own window, so the assistant never sees it.'],
   ['Refuses damaged files', 'If a file has been edited, cut short or rearranged, decryption stops with an error instead of giving you corrupted data.'],
 ]
 
@@ -32,6 +33,32 @@ radlock encrypt taxes-2025.pdf --keyfile E:\\keys\\photo.jpg --recovery
 
 # Change the password in place
 radlock change-password taxes-2025.pdf.radlock`
+
+// "Use with AI assistants" (radlock mcp).
+export const mcpTools = [
+  ['inspect', 'Says what a .radlock file holds (file or folder, size, recovery data, keyfile) without a password.', false],
+  ['verify', 'Checks a file opens with your password and is undamaged, without writing anything.', true],
+  ['encrypt', 'Encrypts one or more files or folders.', true],
+  ['decrypt', 'Decrypts a .radlock file next to it. A folder stays unlocked in the window as usual.', true],
+]
+
+export const mcpClaudeCode = `claude mcp add --scope user radlock -- "$env:LOCALAPPDATA\\Programs\\Radlock\\radlock.exe" mcp`
+
+export const mcpDesktopConfig = `{
+  "mcpServers": {
+    "radlock": {
+      "command": "C:\\\\Users\\\\YOUR-NAME\\\\AppData\\\\Local\\\\Programs\\\\Radlock\\\\radlock.exe",
+      "args": ["mcp"]
+    }
+  }
+}`
+
+export const mcpPrompts = [
+  'Encrypt everything in my Taxes\\2025 folder.',
+  'Is D:\\Backup\\Photos.radlock still good?',
+  'Decrypt Journal.radlock on my desktop.',
+  'Which of the .radlock files in Documents need a keyfile?',
+]
 
 // Schematic of a .radlock file (format version 2); widths are illustrative, not to scale.
 export const fileLayout = [
@@ -98,5 +125,13 @@ export const faqs = [
   {
     q: 'How do I uninstall it?',
     a: "Open radlock-gui.exe and click Uninstall, or run radlock uninstall-menu. Your .radlock files aren't touched, so decrypt anything you still need first.",
+  },
+  {
+    q: 'Can an AI assistant see my password?',
+    a: "No. When Claude (or another assistant) encrypts, decrypts or checks a file through Radlock, Radlock's own window opens and you type the password there. The assistant is only told the result, such as where the file was saved or that you cancelled. Nothing is encrypted or decrypted unless you click the button yourself.",
+  },
+  {
+    q: 'I asked my AI assistant to encrypt something, but no window appeared.',
+    a: "Look for Radlock flashing in the taskbar: Windows sometimes opens it behind the app you're in. The assistant waits until you finish or close the window. If there's no Radlock window at all, check that Radlock is installed (run radlock-gui.exe and click Install) and that your assistant lists radlock among its tools.",
   },
 ]

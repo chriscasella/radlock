@@ -1,4 +1,5 @@
 mod cli;
+mod mcp;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -179,6 +180,7 @@ fn run(cli: Cli) -> Result<()> {
                 radlock::passphrase::entropy_bits(words).floor()
             );
         }
+        Command::Mcp => mcp::serve()?,
         #[cfg(windows)]
         Command::InstallMenu => {
             use radlock::shell::Menu;
