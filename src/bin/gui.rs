@@ -1314,11 +1314,13 @@ impl App {
         match &mut self.stage {
             Stage::Form(FormStatus::Working(rx)) => {
                 let Ok(result) = rx.try_recv() else { return };
-                self.confirm.clear();
                 let changing = self.mode == Mode::ChangePassword;
+                // On failure the fields stay filled, so trying again (say, after closing
+                // a file that was in use) is one click.
                 if result.is_ok() {
                     // The session (if any) keeps its own copy in `creds`.
                     self.password.clear();
+                    self.confirm.clear();
                     self.new_password.clear();
                     self.new_confirm.clear();
                 }
